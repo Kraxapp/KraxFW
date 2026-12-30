@@ -22,7 +22,7 @@ jobs:
 
       - name: Compile and run native core unit tests
         run: |
-          g++ -std=gnu++17 -Wall -Wextra -Isrc \
+          g++ -std=gnu++17 -Wall -Wextra -Werror -Isrc \
             src/core/DeviceClassifier.cpp \
             test/test_core/test_main.cpp \
             -o /tmp/test_core
@@ -35,6 +35,17 @@ jobs:
             -fsanitize=address,undefined -fno-omit-frame-pointer \
             test/test_runtime/test_main.cpp -o /tmp/test_runtime
           node --experimental-strip-types test/test_runtime/fixtures.mjs /tmp/test_runtime
+
+      - name: Test boot confirmation and interrupted updates
+        env:
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          for pair in OtaSession:main BootHealth:boot; do
+            g++ -std=gnu++17 -Wall -Wextra -Werror -Isrc -Iinclude -Itest/host/ota/sdk \
+              -fsanitize=address,undefined -fno-omit-frame-pointer \
+              src/core/${pair%:*}.cpp test/host/ota/${pair#*:}.cpp -o /tmp/test_ota
+            /tmp/test_ota
+          done
 
       - uses: actions/setup-python@v5
         with:
@@ -50,4 +61,6 @@ jobs:
         run: pip install --upgrade platformio
 
       - name: Build firmware (cardputer-adv)
-        run: pio run -e cardputer-adv
+        run: |
+          pio run -e cardputer-adv
+          python test/host/check_image.py

@@ -28,28 +28,38 @@ const char* reasonLabel(esp_reset_reason_t reason) {
     }
 }
 
-void readImageState(const esp_partition_t* running) {
+bool readImageState(const esp_partition_t* running, bool confirming = false) {
     esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
-    health.imageState = "untracked";
+    health.imageState = "unreadable";
     health.pending = false;
-    if (!running || esp_ota_get_state_partition(running, &state) != ESP_OK) return;
+    if (!running) return false;
+    const auto error = esp_ota_get_state_partition(running, &state);
+    if (error != ESP_OK && error != ESP_ERR_NOT_FOUND) return false;
     switch (state) {
         case ESP_OTA_IMG_PENDING_VERIFY:
             health.imageState = "pending";
             health.pending = true;
             break;
         case ESP_OTA_IMG_NEW: health.imageState = "new"; break;
-        case ESP_OTA_IMG_VALID: health.imageState = "valid"; break;
+        case ESP_OTA_IMG_VALID:
+            health.imageState = "valid";
+            return error == ESP_OK;
         case ESP_OTA_IMG_INVALID: health.imageState = "invalid"; break;
         case ESP_OTA_IMG_ABORTED: health.imageState = "aborted"; break;
-        default: break; // First installation via a serial flasher.
+        case ESP_OTA_IMG_UNDEFINED:
+            // First serial installation may not have an OTA entry yet.
+            health.imageState = "untracked";
+            return !confirming;
+        default: break;
     }
+    return false;
 }
 } // namespace
 
 const BootHealth& bootHealth() { return health; }
 
 bool finishStartup(bool kernelReady) {
+    health = BootHealth{};
     const auto* running = esp_ota_get_running_partition();
     const auto* boot = esp_ota_get_boot_partition();
     const auto* next = esp_ota_get_next_update_partition(nullptr);
@@ -62,7 +72,7 @@ bool finishStartup(bool kernelReady) {
     // this target. The image descriptor contains all 32 digest bytes.
     if (const auto* app = esp_ota_get_app_description()) formatHex(app->app_elf_sha256, health.elfSha256);
     health.resetReason = reasonLabel(esp_reset_reason());
-    readImageState(running);
+    bool valid = readImageState(running);
     if (health.pending) {
         if (!kernelReady) {
             // The IDF checks for a bootable fallback before invalidating us.
@@ -75,9 +85,9 @@ bool finishStartup(bool kernelReady) {
             KRAX_LOGE("BOOT", "OTA confirmation failed (%d)", static_cast<int>(err));
             return false;
         }
-        readImageState(running);
+        valid = readImageState(running, true);
     }
-    health.ready = kernelReady && running && !health.pending;
+    health.ready = kernelReady && valid && running && boot && running->address == boot->address;
     KRAX_LOGI("BOOT", "Running %s (%s), reset %s", health.runningSlot, health.imageState, health.resetReason);
     return health.ready;
 }

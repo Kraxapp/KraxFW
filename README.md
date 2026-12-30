@@ -36,8 +36,8 @@
 
 | Измерение PlatformIO | 0.2.2 | 0.2.3 |
 | --- | ---: | ---: |
-| Flash в слоте 3 МиБ | 1 456 093 Б | 1 466 937 Б |
-| Статическая RAM | 87 236 Б | 87 420 Б |
+| Flash в слоте 3 МиБ | 1 456 093 Б | 1 468 485 Б |
+| Статическая RAM | 87 236 Б | 87 220 Б |
 
 Значения зависят от версий библиотек. Размер файла `firmware.bin` вместе с заголовками может отличаться от расчёта Flash в PlatformIO. Для обновления используйте фактическую длину файла.
 
@@ -93,6 +93,12 @@ g++ -std=gnu++17 -Isrc src/core/DeviceClassifier.cpp test/test_core/test_main.cp
 /tmp/test_core
 g++ -std=gnu++17 -Isrc -Iinclude test/test_runtime/test_main.cpp -o /tmp/test_runtime
 node --experimental-strip-types test/test_runtime/fixtures.mjs /tmp/test_runtime
+g++ -std=gnu++17 -Isrc -Iinclude -Itest/host/ota/sdk src/core/OtaSession.cpp test/host/ota/main.cpp -o /tmp/test_ota
+/tmp/test_ota
+g++ -std=gnu++17 -Isrc -Iinclude -Itest/host/ota/sdk src/core/BootHealth.cpp test/host/ota/boot.cpp -o /tmp/test_boot
+/tmp/test_boot
+pio run -e cardputer-adv
+python test/host/check_image.py
 ```
 
 Для проверки на устройстве закройте монитор порта и откройте главный экран Cardputer-Adv. В Python из окружения PlatformIO уже есть `pyserial`. Без флага `--exercise` скрипт только читает версию и состояние загрузки. С флагом он устанавливает аддон со случайным именем, сравнивает значения на плате с эмулятором, проверяет отладчик и обработку сбоев, удаляет свои тестовые файлы и сверяет исходный каталог по CRC. Во время проверки оставьте плату подключённой.
@@ -133,7 +139,10 @@ python test/usb/check_device.py --port COM4 --exercise
 - `wifi_list`, `wifi_set`, `wifi_del`, `mode_set` управляют сохранёнными сетями и режимом связи.
 - `addon_list` выдаёт до восьми файлов, продолжение запрашивают с `offset`. Для установки используйте `addon_begin`, `addon_chunk`, `addon_commit` с CRC32 IEEE в виде восьми hex-цифр. Доступны `addon_abort`, `addon_del`, `addon_run` и `debug`. На плату отправляют скомпилированный KBC1 с кодом инициализации или обработчиком событий. Набор функций без точки входа отклоняется с ошибкой `missing_entrypoint`.
 - `ota_begin` принимает `size` и обязательный SHA-256 файла. Передавайте только образ приложения. После `ota_chunk` и `ota_commit` снова подключитесь к той же плате и сравните `fw_version`, `ota_slot`, `boot_slot`, `boot_ok` и `ota_state`. Ответ на `ota_commit` подтверждает проверку записанного образа. Успешный запуск проверяют отдельно.
+- При `image_format: 1` передайте в `ota_begin` ещё два поля `fw_version` и `elf_sha256` нового образа. Дождитесь `bound: true`. Плата проверит чип, модель, версию и идентификатор ELF до первой записи во флеш. Для совместимости с прежними клиентами команда без этой пары полей сохраняет поддержку старых образов. SHA-256 всего файла остаётся обязательным.
 - `ota_abort` отменяет запись. `reboot_bootloader` переводит плату в ROM-загрузчик.
+
+В `firmware.bin` поле `app_elf_sha256` занимает байты 176–207. Описание KraxFW версии 1 занимает 64 байта со смещения 288, сразу после `esp_app_desc_t`. Сначала идут байты `4B 52 41 58 46 57 01 00`, затем 16 байт для `cardputer-adv`, 32 байта для строки версии и 8 зарезервированных байт. Строки в ASCII дополнены нулями. Тест `check_image.py` проверяет размещение описания и соответствие файла ELF.
 
 В `data` передавайте Base64 до `max_chunk` **исходных** байт. Указывайте смещение в байтах до блока, сверяйте ответ `bytes` с общим количеством переданных байт. На старых сборках без `supports_offsets` используйте блоки до 640 байт. При простое 30 секунд прошивка отменяет передачу. Если соединение оборвалось при завершении OTA, сначала проверьте запущенную версию через `hello`.
 

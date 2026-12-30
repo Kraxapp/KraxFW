@@ -16,8 +16,10 @@ enum class LogLevel : uint8_t {
 // Zero-RAM serial logger (removed unread 844B SPSC ring buffer that raced with NimBLE task).
 class Logger {
 public:
-    static void log(LogLevel lvl, const char* tag, const char* fmt, ...)
-        __attribute__((format(printf, 3, 4)));
+#if defined(__GNUC__)
+    __attribute__((format(printf, 3, 4)))
+#endif
+    static void log(LogLevel lvl, const char* tag, const char* fmt, ...);
 };
 
 } // namespace krax

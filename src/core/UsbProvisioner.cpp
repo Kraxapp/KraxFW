@@ -1,7 +1,7 @@
 #include "UsbProvisioner.hpp"
 #include "BoardConfig.hpp"
 #include "core/JsonMini.hpp"
-#include "core/Hex.hpp"
+#include "core/FirmwareImage.hpp"
 #include "core/BootHealth.hpp"
 #include "vm/KbcFile.hpp"
 #include "vm/AddonPaths.hpp"
@@ -56,17 +56,6 @@ bool equalsIgnoreCase(const char* a, const char* b) {
     return *a == '\0' && *b == '\0';
 }
 
-void copyLowerHex(const char* src, char* dst, size_t dstSize) {
-    if (!dst || dstSize == 0) return;
-    size_t i = 0;
-    if (src) {
-        for (; src[i] != '\0' && i + 1 < dstSize; ++i) {
-            dst[i] = toLowerAscii(src[i]);
-        }
-    }
-    dst[i] = '\0';
-}
-
 struct AddonListEntry {
     char slug[41];
     size_t size;
@@ -74,10 +63,6 @@ struct AddonListEntry {
 };
 
 } // namespace
-
-UsbProvisioner::~UsbProvisioner() {
-    abortOta();
-}
 
 bool UsbProvisioner::ensureLittleFs() {
     if (!fsReady_) {
@@ -101,25 +86,9 @@ void UsbProvisioner::cleanupAddonTmp() {
 }
 
 void UsbProvisioner::cancelTransfer() {
-    abortOta();
+    ota_.cancel();
     cleanupAddonTmp();
     rx_.reset();
-}
-
-void UsbProvisioner::resetOtaState() {
-    otaHandle_ = 0;
-    otaPart_ = nullptr;
-    otaBytes_ = 0;
-    otaExpectedBytes_ = 0;
-    otaExpectedSha_[0] = '\0';
-    otaActive_ = false;
-}
-
-void UsbProvisioner::abortOta() {
-    if (!otaActive_) return;
-    esp_ota_abort(otaHandle_);
-    mbedtls_sha256_free(&otaShaCtx_);
-    resetOtaState();
 }
 
 void UsbProvisioner::sendError(const char* msg) const {
@@ -151,7 +120,7 @@ void UsbProvisioner::sendHello(const ServiceHub& services) {
     Serial.printf(
         "{\"v\":1,\"ok\":true,\"op\":\"hello\",\"hw_uid\":\"%s\",\"board\":\"cardputer-adv\",\"fw_version\":\"%s\","
         "\"app_mode\":\"%s\",\"supports_usb_ota\":%s,\"supports_kbc\":true,\"supports_debug\":true,"
-        "\"supports_offsets\":true,\"supports_target\":true,\"max_chunk\":%u,\"transfer\":\"%s\","
+        "\"image_format\":1,\"supports_offsets\":true,\"supports_target\":true,\"max_chunk\":%u,\"transfer\":\"%s\","
         "\"elf_sha256\":\"%s\",\"keyboard_ready\":%s,\"vm_paused\":%s,"
         "\"ota_slot\":\"%s\",\"boot_slot\":\"%s\",\"ota_state\":\"%s\",\"last_invalid_slot\":\"%s\","
         "\"boot_ok\":%s,\"reset_reason\":\"%s\",\"ota_capacity\":%u,"
@@ -160,9 +129,9 @@ void UsbProvisioner::sendHello(const ServiceHub& services) {
         "\"fs_ready\":%s,\"fs_total\":%u,\"fs_used\":%u,\"wifi_saved_count\":%u,"
         "\"wifi_connected\":%s,\"wifi_ssid\":\"%s\",\"wifi_ip\":\"%s\","
         "\"wifi_status\":\"%s\",\"wifi_err\":\"%s\",\"wifi_reason\":%u}\n",
-        uid, FirmwareInfo::kVersion, services.net.isOnlineMode() ? "online" : "offline",
+        uid, firmware::descriptor.version, services.net.isOnlineMode() ? "online" : "offline",
         boolean(boot.ready && boot.updateCapacity), static_cast<unsigned>(usb::kMaxChunkBytes),
-        otaActive_ ? "ota" : addonUploadOpen_ ? "addon" : "idle",
+        ota_.active() ? "ota" : addonUploadOpen_ ? "addon" : "idle",
         boot.elfSha256, boolean(services.hal.keyboard.isReady()), boolean(AddonsModule::isPaused()),
         boot.runningSlot, boot.bootSlot, boot.imageState, boot.lastInvalidSlot,
         boolean(boot.ready), boot.resetReason, static_cast<unsigned>(boot.updateCapacity),
@@ -506,131 +475,62 @@ void UsbProvisioner::handleAddonRun(const char* line, OpenModuleFn onOpenModule)
 }
 
 void UsbProvisioner::handleOtaBegin(const char* line, ToastFn onToast) {
-    if (!bootHealth().ready) return sendError("ota_unconfirmed");
-    const esp_partition_t* part = esp_ota_get_next_update_partition(nullptr);
-    if (!part) {
-        sendError("no_ota_partition");
-        return;
+    size_t size = 0;
+    if (!json_mini::extractUInt(line, "size", size)) return sendError("invalid_ota_size");
+    const auto* shaValue = json_mini::findKeyValue(line, "sha256");
+    if (!shaValue || json_mini::detail::isJsonNull(shaValue)) return sendError("sha256_required");
+    char sha[65];
+    if (!json_mini::extractString(line, "sha256", sha, sizeof(sha))) return sendError("invalid_sha256");
+    char version[sizeof(firmware::Descriptor::version)], elf[65];
+    const bool bound = json_mini::findKeyValue(line, "fw_version") || json_mini::findKeyValue(line, "elf_sha256");
+    if (bound && (!json_mini::extractString(line, "fw_version", version, sizeof(version)) ||
+                  !json_mini::extractString(line, "elf_sha256", elf, sizeof(elf)))) {
+        return sendError("invalid_ota_identity");
     }
-
-    size_t expectedSize = 0;
-    if (!json_mini::extractUInt(line, "size", expectedSize) || expectedSize < kMinOtaBytes) {
-        sendError("invalid_ota_size");
-        return;
-    }
-    if (expectedSize > part->size) {
-        sendError("ota_too_large");
-        return;
-    }
-
-    const char* shaVal = json_mini::findKeyValue(line, "sha256");
-    if (!shaVal || json_mini::detail::isJsonNull(shaVal)) {
-        sendError("sha256_required");
-        return;
-    }
-    char sha[65]{};
-    if (!json_mini::extractString(line, "sha256", sha, sizeof(sha)) || !isValidHexLen(sha, 64)) {
-        sendError("invalid_sha256");
-        return;
-    }
-
-    esp_ota_handle_t handle = 0;
-    if (esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &handle) != ESP_OK) {
-        sendError("ota_begin_failed");
-        return;
-    }
-
-    mbedtls_sha256_init(&otaShaCtx_);
-    if (mbedtls_sha256_starts_ret(&otaShaCtx_, 0) != 0) {
-        mbedtls_sha256_free(&otaShaCtx_);
-        esp_ota_abort(handle);
-        sendError("sha256_init_failed");
-        return;
-    }
-
-    otaPart_ = part;
-    otaHandle_ = handle;
-    otaBytes_ = 0;
-    otaExpectedBytes_ = expectedSize;
-    copyLowerHex(sha, otaExpectedSha_, sizeof(otaExpectedSha_));
+    const char* error = ota_.begin(size, sha, bound ? version : nullptr, bound ? elf : nullptr);
+    if (error) return sendError(error);
     lastTransferMs_ = millis();
-    otaActive_ = true;
-
-    if (onToast) {
-        onToast("USB OTA...", ToastTone::Info);
-    }
-
-    Serial.printf("{\"v\":1,\"ok\":true,\"op\":\"ota_begin\",\"size\":%u,\"max_chunk\":%u}\n",
-                  static_cast<unsigned>(otaExpectedBytes_),
-                  static_cast<unsigned>(usb::kMaxChunkBytes));
+    if (onToast) onToast("USB OTA...", ToastTone::Info);
+    Serial.printf("{\"v\":1,\"ok\":true,\"op\":\"ota_begin\",\"size\":%u,\"max_chunk\":%u,\"bound\":%s}\n",
+                  static_cast<unsigned>(size), static_cast<unsigned>(usb::kMaxChunkBytes), bound ? "true" : "false");
 }
 
 void UsbProvisioner::handleOtaChunk(char* line) {
-    if (!otaActive_) return sendError("no_active_ota");
+    if (!ota_.active()) return sendError("no_active_ota");
     size_t n = 0;
-    if (const char* error = usb::readChunk(line, otaBytes_, n)) return sendError(error);
-    const auto* raw = reinterpret_cast<const uint8_t*>(line);
-    if (n > otaExpectedBytes_ - otaBytes_) {
-        abortOta();
-        return sendError("ota_size_overflow");
-    }
-    if (esp_ota_write(otaHandle_, raw, n) != ESP_OK) {
-        abortOta();
-        return sendError("ota_write_failed");
-    }
-    if (mbedtls_sha256_update_ret(&otaShaCtx_, raw, n) != 0) {
-        abortOta();
-        return sendError("ota_hash_failed");
-    }
-    otaBytes_ += n;
+    if (const char* error = usb::readChunk(line, ota_.received(), n)) return sendError(error);
+    if (const char* error = ota_.append(reinterpret_cast<const uint8_t*>(line), n)) return sendError(error);
     lastTransferMs_ = millis();
-    Serial.printf("{\"v\":1,\"ok\":true,\"op\":\"ota_chunk\",\"bytes\":%u}\n", static_cast<unsigned>(otaBytes_));
+    Serial.printf("{\"v\":1,\"ok\":true,\"op\":\"ota_chunk\",\"bytes\":%u}\n", static_cast<unsigned>(ota_.received()));
 }
 
 void UsbProvisioner::handleOtaCommit(const char* line, ToastFn onToast) {
-    if (!otaActive_) return sendError("no_active_ota");
-    const auto fail = [&](const char* reason) {
-        abortOta();
-        sendError(reason);
-    };
-    if (otaBytes_ != otaExpectedBytes_) return fail("ota_size_mismatch");
-    const auto* sha = json_mini::findKeyValue(line, "sha256");
-    if (sha && !json_mini::detail::isJsonNull(sha)) {
-        char expected[65];
-        if (!json_mini::extractString(line, "sha256", expected, sizeof(expected)) ||
-            !isValidHexLen(expected, 64)) return fail("invalid_sha256");
-        if (!equalsIgnoreCase(expected, otaExpectedSha_)) return fail("sha256_mismatch");
+    if (!ota_.active()) return sendError("no_active_ota");
+    const auto* value = json_mini::findKeyValue(line, "sha256");
+    const bool hasSha = value && !json_mini::detail::isJsonNull(value);
+    char sha[65];
+    if (hasSha && !json_mini::extractString(line, "sha256", sha, sizeof(sha))) {
+        ota_.cancel();
+        return sendError("invalid_sha256");
     }
-    uint8_t digest[32];
-    if (mbedtls_sha256_finish_ret(&otaShaCtx_, digest)) return fail("ota_hash_failed");
-    char actual[65];
-    formatHex(digest, actual);
-    if (strcmp(actual, otaExpectedSha_)) return fail("sha256_mismatch");
-    mbedtls_sha256_free(&otaShaCtx_);
-
-    const auto* part = otaPart_;
-    const size_t bytes = otaBytes_;
-    // esp_ota_end consumes the handle on both success and failure.
-    const esp_err_t endErr = esp_ota_end(otaHandle_);
-    resetOtaState();
-    if (endErr != ESP_OK) return sendError(endErr == ESP_ERR_OTA_VALIDATE_FAILED ? "ota_invalid_image" : "ota_end_failed");
-    if (esp_ota_set_boot_partition(part) != ESP_OK) return sendError("ota_set_boot_failed");
+    OtaSession::Receipt receipt;
+    if (const char* error = ota_.finish(hasSha ? sha : nullptr, receipt)) return sendError(error);
     if (onToast) onToast("Verified - restarting", ToastTone::Ok);
     Serial.printf("{\"v\":1,\"ok\":true,\"op\":\"ota_commit\",\"bytes\":%u,"
                   "\"sha256\":\"%s\",\"boot_slot\":\"%s\",\"rebooting\":true}\n",
-                  static_cast<unsigned>(bytes), actual, part->label);
+                  static_cast<unsigned>(receipt.bytes), receipt.sha256, receipt.bootSlot);
     Serial.flush();
     delay(150);
     esp_restart();
 }
 
 void UsbProvisioner::handleOtaAbort() {
-    abortOta();
+    ota_.cancel();
     Serial.print("{\"v\":1,\"ok\":true,\"op\":\"ota_abort\"}\n");
 }
 
 void UsbProvisioner::handleRebootBootloader() {
-    abortOta();
+    ota_.cancel();
     cleanupAddonTmp();
     Serial.print("{\"v\":1,\"ok\":true,\"op\":\"reboot_bootloader\",\"rebooting_bootloader\":true}\n");
     Serial.flush();
@@ -657,7 +557,7 @@ void UsbProvisioner::handleLine(char* line, ServiceHub& services, ToastFn onToas
         if (!json_mini::extractString(line, "target", expected, sizeof(expected)) ||
             !equalsIgnoreCase(actual, expected)) return sendError("wrong_device");
     }
-    if (otaActive_ && strcmp(op, "hello") && strcmp(op, "ota_chunk") && strcmp(op, "ota_commit") &&
+    if (ota_.active() && strcmp(op, "hello") && strcmp(op, "ota_chunk") && strcmp(op, "ota_commit") &&
         strcmp(op, "ota_abort")) return sendError("ota_in_progress");
     if (addonUploadOpen_ && strcmp(op, "hello") && strcmp(op, "addon_chunk") && strcmp(op, "addon_commit") &&
         strcmp(op, "addon_abort") && strcmp(op, "debug")) return sendError("addon_in_progress");

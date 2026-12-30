@@ -6,8 +6,7 @@
 #include "services/ServiceHub.hpp"
 #include <cstddef>
 #include <cstdint>
-#include <esp_ota_ops.h>
-#include <mbedtls/sha256.h>
+#include "core/OtaSession.hpp"
 
 namespace krax {
 
@@ -18,18 +17,14 @@ public:
     using OpenModuleFn = void (*)(const char* moduleId);
 
     static constexpr size_t kLineBufSize = usb::kLineBytes;
-    ~UsbProvisioner();
 
     void poll(ServiceHub& services, ToastFn onToast, OpenModuleFn onOpenModule = nullptr);
-    bool isOtaActive() const { return otaActive_; }
-    bool transferring() const { return otaActive_ || addonUploadOpen_; }
-    uint8_t progress() const {
-        return otaExpectedBytes_ ? static_cast<uint8_t>(otaBytes_ * 100u / otaExpectedBytes_) : 0;
-    }
+    bool isOtaActive() const { return ota_.active(); }
+    bool transferring() const { return ota_.active() || addonUploadOpen_; }
+    uint8_t progress() const { return ota_.progress(); }
     void cancelTransfer();
 
 private:
-    static constexpr size_t kMinOtaBytes = 65536;
     static constexpr size_t kAddonListPageSize = 8;
 
     void handleLine(char* line, ServiceHub& services, ToastFn onToast, OpenModuleFn onOpenModule);
@@ -56,8 +51,6 @@ private:
 
     bool ensureLittleFs();
     void cleanupAddonTmp();
-    void resetOtaState();
-    void abortOta();
 
     usb::Receiver rx_{};
     uint32_t lastTransferMs_ = 0;
@@ -70,13 +63,7 @@ private:
     size_t addonExpectedBytes_ = 0;
     uint32_t addonCrc_ = 0;
 
-    bool otaActive_ = false;
-    esp_ota_handle_t otaHandle_ = 0;
-    const esp_partition_t* otaPart_ = nullptr;
-    size_t otaBytes_ = 0;
-    size_t otaExpectedBytes_ = 0;
-    char otaExpectedSha_[65]{};
-    mbedtls_sha256_context otaShaCtx_{};
+    OtaSession ota_;
 };
 
 } // namespace krax

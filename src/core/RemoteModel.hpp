@@ -25,8 +25,8 @@ struct Shortcut {
 struct Action {
     const char* name;
     Shortcut pc;
-    Shortcut mac;
-    Shortcut linuxKey;
+    Shortcut mac{};
+    Shortcut linuxKey{};
 
     constexpr Shortcut shortcut(uint8_t profile) const {
         if (profile == 1 && mac.label) return mac;

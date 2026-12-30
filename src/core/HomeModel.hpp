@@ -112,7 +112,7 @@ public:
         // Scrollable list (Krax list, Deck dock, Cyber HUD):
         // Down scrolls down through every item; in Krax, Down past the last item reveals the 2x3 grid.
         if (e.isDown()) {
-            if (style_ == 0 && selected() + 1 >= kCategoryCount) {
+            if (style_ == 0 && selected() + 1u >= kCategoryCount) {
                 if (e.type == KeyEventType::Press) {
                     expanded_ = true;
                     lastStep_ = now;
