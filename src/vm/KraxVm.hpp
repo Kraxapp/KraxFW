@@ -3,15 +3,10 @@
 #include "AddonStore.hpp"
 #include "AddonFooter.hpp"
 #include "KbcFormat.hpp"
-#include "hal/I2cBus.hpp"
-#include "hal/Imu.hpp"
-#include "hal/IrTx.hpp"
-#include "ui/DirtyCanvas.hpp"
-#include "ui/Screen.hpp"
+#include "vm/VmPlatform.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <lgfx/utility/lgfx_qrcode.h>
 
 namespace krax::vm {
 
@@ -105,21 +100,25 @@ struct DrawCmd {
 struct DisplayList {
     static constexpr size_t kMaxCmds = kKbcMaxDrawCommands;
     static constexpr size_t kTextPoolBytes = kKbcMaxDrawTextBytes;
-    static constexpr size_t kQrBufSize = 144;
+    struct CachedQr {
+        QRCode code{};
+        uint8_t modules[144]{};
+        char payload[96]{};
+    };
+    static_assert(kKbcMaxDrawQrCodes <= 8, "Each active QR slot uses one mask bit");
 
     DrawCmd  cmds[kMaxCmds]{};
     uint16_t count = 0;
     char     textPool[kTextPoolBytes]{};
     uint16_t textUsed = 0;
-    QRCode   qr{};
-    uint8_t  qrBuf[kQrBufSize]{};
-    bool     qrValid = false;
+    CachedQr qr[kKbcMaxDrawQrCodes]{};
+    uint8_t  qrMask = 0;
     bool     overflow = false;
 
     void clear();
     uint16_t internText(const char* s);
     bool push(const DrawCmd& cmd);
-    bool setQr(const char* payload);
+    int16_t internQr(const char* payload);
     uint32_t digest() const;
 };
 
@@ -135,6 +134,9 @@ public:
     static constexpr size_t   kMaxArrays     = kKbcMaxArrays;
     static constexpr size_t   kMaxArrayLen   = kKbcMaxArrayLength;
     static constexpr uint32_t kGasLimit      = kKbcMaxInstructions;
+    // A cooperative deadline. A running driver has to return before the
+    // interpreter can stop further calls.
+    static constexpr uint32_t kHookBudgetUs  = 250000;
 
     KraxVm() = default;
     ~KraxVm();
@@ -143,26 +145,27 @@ public:
 
     bool loadFromFile(const char* path, const char* slug);
     bool load(const uint8_t* bytes, size_t size, const char* slug = "app");
-    void unload(ui::UiHost* host = nullptr);
+    void unload();
 
-    bool mount(ui::UiHost& host, const char* slug);
+    // The host owns the running VM and must outlive it. The slug is fixed
+    // at load time so the mount and storage identity cannot diverge.
+    bool mount(ui::UiHost& host);
     void tick(ui::UiHost& host, uint32_t nowMs);
     void dispatchAction(ui::UiHost& host, const ui::InputAction& action);
-    void unmount(ui::UiHost& host);
 
     void renderDisplayList(const ui::UiHost& host, ui::BandPainter& p) const;
     void releaseAllHardware(ui::UiHost& host);
 
     struct DebugState {
         uint32_t session = 0, lastPoll = 0, gas = 0;
-        uint32_t pauseStart = 0, pauseTime = 0;
+        uint32_t pauseStart = 0, pauseTime = 0, activeUs = 0;
         uint16_t from = 0, until = 0;
         uint16_t pc = 0, breakpoint = kKbcInvalidFunc;
         bool paused = false, step = false, resume = false;
     } debug;
     bool readDebugSlot(bool local, uint16_t slot, char* out, size_t size) const;
     bool isLoaded() const { return bin_ != nullptr; }
-    bool isMounted() const { return mounted_; }
+    bool isMounted() const { return mountedHost_ != nullptr; }
     bool hasError() const { return error_[0] != '\0'; }
     const char* errorMsg() const { return error_; }
     bool stopRequested() const { return stopRequested_; }
@@ -203,36 +206,7 @@ public:
     char lastActionCh() const { return lastActionCh_; }
     bool lastActionRepeat() const { return lastActionRepeat_; }
 
-    // Bridge hardware state owned per running VM instance (released on exit)
-    struct BridgeHw {
-        Imu imu;
-        bool imuAttempted = false;
-        uint32_t lastImuMs = 0;
-        ImuSample imuSample{};
-
-        IrTx irTx;
-        bool ledAcquired = false;
-        bool audioAcquired = false;
-        bool micActive = false;
-
-        I2cBus groveBus;
-        bool groveBusReady = false;
-        uint8_t groveGpioMask = 0; // bit 0 = G1, bit 1 = G2
-
-        bool wifiAcquired = false;
-        bool wifiScanBusy = false;
-        uint32_t wifiScanSeq = 0;
-        struct WifiAp {
-            char ssid[33];
-            int8_t rssi;
-        };
-        WifiAp wifiAps[16]{};
-        uint8_t wifiApCount = 0;
-
-        bool bleSpoofAcquired = false;
-        bool bleCustomActive = false;
-        bool hidUsed = false;
-    };
+    using BridgeHw = VmHardware;
     BridgeHw& hw() { return hw_; }
 
     struct VmArray {
@@ -256,9 +230,17 @@ private:
     bool execute(ui::UiHost& host, uint16_t pc, uint32_t gas, bool resumed);
     void continueDebug(ui::UiHost& host);
     bool install(std::unique_ptr<uint8_t[]> bytes, size_t size, const char* slug);
-    bool invokeHook(ui::UiHost& host, uint16_t funcIdx, const Value* args, uint8_t argc);
+    enum class Hook : uint8_t { Init, Mount, Tick, Action, Draw, Unmount };
+    bool invokeHook(ui::UiHost& host, Hook role, uint16_t funcIdx, const Value* args = nullptr, uint8_t argc = 0);
+    void finishMount(ui::UiHost& host);
+    void unmount(ui::UiHost& host);
     void completeFrame(ui::UiHost& host, bool draw = true);
     Value dispatchSyscall(ui::UiHost& host, uint16_t sysId, const Value* args, uint8_t argc);
+
+    Value dispatchDrawing(ui::UiHost& host, uint16_t sysId, const Value* args, uint8_t argc);
+    Value dispatchMath(uint16_t sysId, const Value* args, uint8_t argc);
+    Value dispatchStore(uint16_t sysId, const Value* args, uint8_t argc);
+    Value dispatchHardware(ui::UiHost& host, uint16_t sysId, const Value* args, uint8_t argc);
 
     void setError(const char* msg);
     void compactDynStrings(uint8_t pinned = 0xff);
@@ -296,7 +278,8 @@ private:
 
     char        slug_[41]{};
     char        error_[48]{};
-    bool        mounted_ = false;
+    ui::UiHost* mountedHost_ = nullptr;
+    Hook        activeHook_ = Hook::Init;
     bool        dirty_ = false;
     bool        halted_ = false;
     bool        stopRequested_ = false;

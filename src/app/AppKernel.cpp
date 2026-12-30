@@ -687,8 +687,7 @@ void AppKernel::renderDirty(uint32_t nowMs) {
 }
 
 void AppKernel::tick(bool pollUsb) {
-    static int64_t s_prevTickUs = 0;
-    const int64_t tickStartUs = esp_timer_get_time();
+    const auto tickStartUs = static_cast<uint32_t>(esp_timer_get_time());
 
     if (pollUsb) usbProvisioner_.poll(services_, &AppKernel::toastToneCallback, &AppKernel::openModuleCallback);
     if (usbProvisioner_.isOtaActive() && updateProgress_ == 0xff) {
@@ -826,14 +825,7 @@ void AppKernel::tick(bool pollUsb) {
     // Sample after input dispatch so a newly started reveal cannot predate its timestamp.
     renderDirty(millis());
 
-    const int64_t tickEndUs = esp_timer_get_time();
-    const uint32_t busyUs = tickEndUs > tickStartUs ? static_cast<uint32_t>(tickEndUs - tickStartUs) : 0;
-    const uint32_t periodUs = (s_prevTickUs > 0 && tickStartUs > s_prevTickUs)
-        ? static_cast<uint32_t>(tickStartUs - s_prevTickUs)
-        : busyUs;
-    s_prevTickUs = tickStartUs;
-    recordLoopTick(busyUs, periodUs);
-
+    recordLoopTick(tickStartUs, static_cast<uint32_t>(esp_timer_get_time()));
     delay(usbProvisioner_.transferring() ? 1 : deepSleeping_ ? 60 : 5);
 }
 

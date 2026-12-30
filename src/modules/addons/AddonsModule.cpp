@@ -286,7 +286,7 @@ bool AddonsModule::launchVm(ui::UiHost& host, const char* slug) {
     stopVm(host, false);
     if (!slug || !slug[0]) return false;
 
-    vm_ = new (std::nothrow) vm::KraxVm();
+    vm_.reset(new (std::nothrow) vm::KraxVm());
     if (!vm_) {
         host.toast("Low memory", ToastTone::Err);
         return false;
@@ -295,8 +295,7 @@ bool AddonsModule::launchVm(ui::UiHost& host, const char* slug) {
     vm::addonPath(path, slug);
     if (!vm_->loadFromFile(path, slug)) {
         host.toast(vm_->errorMsg()[0] ? vm_->errorMsg() : "Bad KBC", ToastTone::Err);
-        delete vm_;
-        vm_ = nullptr;
+        vm_.reset();
         return false;
     }
 
@@ -306,13 +305,13 @@ bool AddonsModule::launchVm(ui::UiHost& host, const char* slug) {
     confirmingSnap_ = false;
     host.clearConfirm();
 
-    s_activeVm_ = vm_;
+    s_activeVm_ = vm_.get();
     vm_->debug.session = s_pendingSession_;
     vm_->debug.lastPoll = millis();
     vm_->debug.breakpoint = s_pendingBreakpoint_;
     s_pendingSession_ = 0;
     s_pendingBreakpoint_ = vm::kKbcInvalidFunc;
-    vm_->mount(host, slug);
+    vm_->mount(host);
     pausedSnap_ = vm_->debug.paused;
     lastLoadChipMs_ = host.nowMs();
     if (vm_->stopRequested()) {
@@ -328,10 +327,8 @@ bool AddonsModule::launchVm(ui::UiHost& host, const char* slug) {
 
 void AddonsModule::stopVm(ui::UiHost& host, bool showToast) {
     if (vm_) {
-        if (s_activeVm_ == vm_) s_activeVm_ = nullptr;
-        vm_->unload(&host);
-        delete vm_;
-        vm_ = nullptr;
+        if (s_activeVm_ == vm_.get()) s_activeVm_ = nullptr;
+        vm_.reset();
     }
     backHeld_ = false;
     if (view_ == View::Running) {

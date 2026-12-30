@@ -3,17 +3,13 @@
 #include "DirtyCanvas.hpp"
 #include "Icons.hpp"
 #include "Theme.hpp"
+#include "UiTypes.hpp"
 #include "core/HwReq.hpp"
 #include "core/PowerMath.hpp"
 #include "core/Types.hpp"
 #include <cstdint>
 
 namespace krax::ui {
-
-struct KeyHint {
-    const char* key;
-    const char* label;
-};
 
 struct StatusBarModel {
     const char* title = "Krax";

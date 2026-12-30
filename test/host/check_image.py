@@ -1,29 +1,46 @@
-"""Verify the actual PlatformIO application, including linker section placement."""
-import hashlib
+"""Verify the actual PlatformIO build, package, and rejection of damaged parts."""
+import io
+import json
 from pathlib import Path
-import re
-import struct
 import sys
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from pack_firmware import BUILD, OFFSETS, make_archive, read_build, sha, verify
+
+
+def expect_failure(parts, elf_sha, version):
+    try:
+        verify(parts, elf_sha, version)
+    except ValueError:
+        return
+    raise AssertionError("Corrupt or mismatched package accepted")
 
 
 def check_image(build):
-    image = (build / "firmware.bin").read_bytes()
-    elf = (build / "firmware.elf").read_bytes()
-    if not (65536 <= len(image) <= 0x300000):
-        raise ValueError("Invalid application size for the 3 MiB slot")
-    if image[0] != 0xE9 or struct.unpack_from("<H", image, 12)[0] != 9:
-        raise ValueError("Not an ESP32-S3 image")
-    if struct.unpack_from("<I", image, 32)[0] != 0xABCD5432:
-        raise ValueError("Missing ESP application descriptor")
-    if image[176:208] != hashlib.sha256(elf).digest():
-        raise ValueError("ELF differs from the application build")
-    header = Path(__file__).resolve().parents[2] / "include" / "BoardConfig.hpp"
-    version = re.search(rb'kVersion\s*=\s*"([^"]+)"', header.read_bytes())[1]
-    expected = struct.pack("<8s16s32s8x", b"KRAXFW\x01", b"cardputer-adv", version)
-    if image[288:352] != expected:
-        raise ValueError("Missing or stale KraxFW descriptor at offset 288")
-    print("Verified ESP32-S3, ELF digest and KraxFW", version.decode(), "descriptor in", len(image), "bytes")
+    parts, elf_sha, version = read_build(build)
+    data = make_archive(parts, elf_sha, version)
+    assert data == make_archive(dict(reversed(list(parts.items()))), elf_sha, version)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert manifest["elf_sha256"] == elf_sha and manifest["version"] == version
+        assert {p["name"]: p["offset"] for p in manifest["parts"]} == OFFSETS
+        for part in manifest["parts"]:
+            name = part["name"]
+            assert sha(archive.read(name)) == part["sha256"]
+            assert len(parts[name]) == part["size"]
+    expect_failure(parts, "0" * 64, version)
+    expect_failure(parts, elf_sha, version + "x")
+    for name in parts:
+        missing = dict(parts)
+        del missing[name]
+        expect_failure(missing, elf_sha, version)
+        damaged = bytearray(parts[name])
+        damaged[len(damaged) // 2] ^= 0x80
+        expect_failure({**parts, name: bytes(damaged)}, elf_sha, version)
+    print("Verified ESP32-S3, ELF digest, descriptor, partition map and package for KraxFW",
+          version, "in", len(parts["firmware.bin"]), "application bytes")
 
 
 if __name__ == "__main__":
-    check_image(Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".pio/build/cardputer-adv"))
+    check_image(Path(sys.argv[1]) if len(sys.argv) > 1 else BUILD)

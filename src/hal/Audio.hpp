@@ -1,6 +1,7 @@
 #pragma once
 
 #include "I2cBus.hpp"
+#include "ToneQueue.hpp"
 #include <cstdint>
 
 namespace krax {
@@ -16,20 +17,21 @@ public:
     void setVolume(uint8_t volumePct);
     uint8_t volume() const { return volumePct_; }
 
-    // Plays a short enveloped sine tone (non-blocking into DMA up to ~48 ms).
-    void playTone(uint16_t freqHz, uint16_t durationMs);
+    // Returns false if the device is unavailable or the four slots are full.
+    bool playTone(uint16_t freqHz, uint16_t durationMs, uint8_t volumePct);
+    bool playTone(uint16_t freqHz, uint16_t durationMs) { return playTone(freqHz, durationMs, volumePct_); }
     void tick(uint32_t nowMs);
 
 private:
     bool initCodec();
-    void writeSilence(uint16_t frames);
+    bool applyVolume(uint8_t volumePct);
     static uint8_t volumeToReg(uint8_t pct);
 
     I2cBus* bus_ = nullptr;
     bool active_ = false;
-    bool needsSilence_ = false;
+    ToneQueue queue_;
     uint8_t volumePct_ = 65;
-    uint32_t toneEndMs_ = 0;
+    uint8_t appliedVolume_ = 0;
 };
 
 } // namespace krax

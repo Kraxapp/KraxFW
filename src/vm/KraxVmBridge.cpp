@@ -1,14 +1,11 @@
 #include "KraxVm.hpp"
 #include "BoardConfig.hpp"
 #include "core/IrModel.hpp"
-#include "AddonStoreFile.hpp"
-#include "core/Utf8.hpp"
 #include "core/Logger.hpp"
 #include "hal/BoardPins.hpp"
 #include "services/ServiceHub.hpp"
 #include "ui/Theme.hpp"
 #include <Arduino.h>
-#include <cerrno>
 #include <NimBLEDevice.h>
 #include <WiFi.h>
 #include <Wire.h>
@@ -22,7 +19,6 @@
 #include <driver/i2s.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
-#include <new>
 
 namespace krax::vm {
 
@@ -31,130 +27,10 @@ namespace {
 constexpr i2s_port_t kMicI2sPort = I2S_NUM_0;
 constexpr uint32_t   kMicSampleRate = 16000;
 
-ui::FontRole parseFontRole(const KraxVm& vm, const Value& v) {
-    if (v.type == Value::StrRef) {
-        const char* s = vm.resolveStr(v);
-        if (strcasecmp(s, "micro") == 0 || strcasecmp(s, "xs") == 0)     return ui::FontRole::Micro;
-        if (strcasecmp(s, "sm") == 0 || strcasecmp(s, "body") == 0)      return ui::FontRole::Body;
-        if (strcasecmp(s, "md") == 0 || strcasecmp(s, "title") == 0)     return ui::FontRole::Title;
-        if (strcasecmp(s, "mono") == 0)                                   return ui::FontRole::Mono;
-        if (strcasecmp(s, "lg") == 0 || strcasecmp(s, "heading") == 0)   return ui::FontRole::Heading;
-        if (strcasecmp(s, "xl") == 0 || strcasecmp(s, "hero") == 0)      return ui::FontRole::Hero;
-        return ui::FontRole::Body;
-    }
-    const int32_t idx = KraxVm::asInt(v);
-    if (idx < 0 || idx > 5) return ui::FontRole::Body;
-    return static_cast<ui::FontRole>(idx);
-}
-
-uint8_t parseAlign(const KraxVm& vm, const Value& v) {
-    if (v.type == Value::StrRef) {
-        const char* s = vm.resolveStr(v);
-        if (strcasecmp(s, "center") == 0) return 1;
-        if (strcasecmp(s, "right") == 0)  return 2;
-        return 0;
-    }
-    const int32_t idx = KraxVm::asInt(v);
-    return (idx == 1 || idx == 2) ? static_cast<uint8_t>(idx) : 0;
-}
-
-ToastTone parseTone(const KraxVm& vm, const Value& v) {
-    if (v.type == Value::StrRef) {
-        const char* s = vm.resolveStr(v);
-        if (strcasecmp(s, "ok") == 0)   return ToastTone::Ok;
-        if (strcasecmp(s, "warn") == 0) return ToastTone::Warn;
-        if (strcasecmp(s, "err") == 0)  return ToastTone::Err;
-        return ToastTone::Info;
-    }
-    const int32_t idx = KraxVm::asInt(v);
-    if (idx == 1) return ToastTone::Ok;
-    if (idx == 2) return ToastTone::Warn;
-    if (idx == 3) return ToastTone::Err;
-    return ToastTone::Info;
-}
-
-uint16_t themeColorByToken(const ui::UiHost& host, const KraxVm& vm, const Value& v) {
-    const auto& t = host.theme();
-    if (v.type == Value::StrRef) {
-        const char* s = vm.resolveStr(v);
-        if (strcasecmp(s, "bg") == 0)            return t.bg;
-        if (strcasecmp(s, "surface") == 0)       return t.surface;
-        if (strcasecmp(s, "surfaceAlt") == 0)    return t.surfaceAlt;
-        if (strcasecmp(s, "surfaceHi") == 0)     return t.surfaceHi;
-        if (strcasecmp(s, "divider") == 0)       return t.divider;
-        if (strcasecmp(s, "textPrimary") == 0 || strcasecmp(s, "text") == 0) return t.textPrimary;
-        if (strcasecmp(s, "textSecondary") == 0) return t.textSecondary;
-        if (strcasecmp(s, "textDim") == 0 || strcasecmp(s, "dim") == 0)      return t.textDim;
-        if (strcasecmp(s, "accent") == 0)        return t.accent;
-        if (strcasecmp(s, "accentBright") == 0)  return t.accentBright;
-        if (strcasecmp(s, "accentSoft") == 0)    return t.accentSoft;
-        if (strcasecmp(s, "onAccent") == 0)      return t.onAccent;
-        if (strcasecmp(s, "ok") == 0)            return t.ok;
-        if (strcasecmp(s, "warn") == 0)          return t.warn;
-        if (strcasecmp(s, "danger") == 0)        return t.danger;
-        return t.accentBright;
-    }
-    switch (KraxVm::asInt(v)) {
-        case 0:  return t.bg;
-        case 1:  return t.surface;
-        case 2:  return t.surfaceAlt;
-        case 3:  return t.surfaceHi;
-        case 4:  return t.divider;
-        case 5:  return t.textPrimary;
-        case 6:  return t.textSecondary;
-        case 7:  return t.textDim;
-        case 8:  return t.accent;
-        case 9:  return t.accentBright;
-        case 10: return t.accentSoft;
-        case 11: return t.onAccent;
-        case 12: return t.ok;
-        case 13: return t.warn;
-        case 14: return t.danger;
-        default: return host.services().config.themeIndex;
-    }
-}
-
-uint16_t resolveColor565(const ui::UiHost& host, const KraxVm& vm, const Value& v) {
-    if (v.type == Value::StrRef) {
-        const char* s = vm.resolveStr(v);
-        if (s[0] == '#') {
-            char* endp = nullptr;
-            const unsigned long hex = strtoul(s + 1, &endp, 16);
-            if (endp != s + 1) {
-                return ui::rgb565(static_cast<uint8_t>((hex >> 16) & 0xFFu),
-                                  static_cast<uint8_t>((hex >> 8) & 0xFFu),
-                                  static_cast<uint8_t>(hex & 0xFFu));
-            }
-        }
-        return themeColorByToken(host, vm, v);
-    }
-    const int32_t c = KraxVm::asInt(v);
-    if (c > 0xFFFF) {
-        return ui::rgb565(static_cast<uint8_t>((c >> 16) & 0xFF),
-                          static_cast<uint8_t>((c >> 8) & 0xFF),
-                          static_cast<uint8_t>(c & 0xFF));
-    }
-    return static_cast<uint16_t>(c);
-}
-
-const char* actionKindToStr(uint8_t kind) {
-    switch (static_cast<ui::ActionKind>(kind)) {
-        case ui::ActionKind::Up:       return "up";
-        case ui::ActionKind::Down:     return "down";
-        case ui::ActionKind::Left:     return "left";
-        case ui::ActionKind::Right:    return "right";
-        case ui::ActionKind::Select:   return "select";
-        case ui::ActionKind::Back:     return "back";
-        case ui::ActionKind::Action:   return "action";
-        case ui::ActionKind::Shortcut: return "shortcut";
-        case ui::ActionKind::Delete:   return "delete";
-        case ui::ActionKind::Char:     return "char";
-        default:                       return "none";
-    }
-}
-
 void hsvToRgb(float hDeg, float sNorm, float vNorm, uint8_t& r, uint8_t& g, uint8_t& b) {
-    float h = fmodf(hDeg, 360.0f);
+    float h = std::isfinite(hDeg) ? fmodf(hDeg, 360.0f) : 0.0f;
+    if (std::isnan(sNorm)) sNorm = 0;
+    if (std::isnan(vNorm)) vNorm = 0;
     if (h < 0.0f) h += 360.0f;
     if (sNorm < 0.0f) sNorm = 0.0f;
     if (sNorm > 1.0f) sNorm = 1.0f;
@@ -176,6 +52,14 @@ void hsvToRgb(float hDeg, float sNorm, float vNorm, uint8_t& r, uint8_t& g, uint
     r = static_cast<uint8_t>((rf + m) * 255.0f + 0.5f);
     g = static_cast<uint8_t>((gf + m) * 255.0f + 0.5f);
     b = static_cast<uint8_t>((bf + m) * 255.0f + 0.5f);
+}
+
+void setLed(ui::UiHost& host, bool& acquired, uint8_t r, uint8_t g, uint8_t b) {
+    const bool lit = (r | g | b) != 0;
+    if (lit && !acquired) host.applyBrightness(100);
+    neopixelWrite(BoardPins::kRgbLed, r, g, b);
+    if (!lit && acquired) host.applyBrightness(host.services().config.brightness);
+    acquired = lit;
 }
 
 bool initEs8311Mic(I2cBus& bus) {
@@ -378,11 +262,7 @@ uint8_t lookupNamedHidKey(const char* name, uint8_t& outAscii) {
 void KraxVm::releaseAllHardware(ui::UiHost& host) {
     auto& hal = host.services().hal;
 
-    if (hw_.ledAcquired) {
-        neopixelWrite(BoardPins::kRgbLed, 0, 0, 0);
-        host.applyBrightness(host.services().config.brightness);
-        hw_.ledAcquired = false;
-    }
+    if (hw_.ledAcquired) setLed(host, hw_.ledAcquired, 0, 0, 0);
     if (hw_.audioAcquired || hal.audio.ready()) {
         hal.audio.end();
         hw_.audioAcquired = false;
@@ -418,7 +298,9 @@ void KraxVm::releaseAllHardware(ui::UiHost& host) {
     keepAwake_ = false;
 }
 
-Value KraxVm::dispatchSyscall(ui::UiHost& host, uint16_t sysId, const Value* args, uint8_t argc) {
+uint8_t vmThemeIndex(const ui::UiHost& host) { return host.services().config.themeIndex; }
+
+Value KraxVm::dispatchHardware(ui::UiHost& host, uint16_t sysId, const Value* args, uint8_t argc) {
     auto& hal = host.services().hal;
     auto arg = [&](uint8_t idx) -> Value {
         return idx < argc ? args[idx] : Value::nil();
@@ -426,226 +308,8 @@ Value KraxVm::dispatchSyscall(ui::UiHost& host, uint16_t sysId, const Value* arg
 
     switch (sysId) {
         // ---------------------------------------------------------------------
-        // GFX (0x0001..0x000D)
-        // ---------------------------------------------------------------------
-        case KbcSys::GfxClear: {
-            dl_.clear();
-            DrawCmd cmd{};
-            cmd.op = DrawOp::Clear;
-            if (argc >= 1 && args[0].type != Value::Nil) {
-                cmd.flags = 0x01u;
-                cmd.color = resolveColor565(host, *this, args[0]);
-            }
-            dl_.push(cmd);
-            return Value::nil();
-        }
-        case KbcSys::GfxFillRect:
-        case KbcSys::GfxDrawRect: {
-            DrawCmd cmd{};
-            cmd.op = (sysId == KbcSys::GfxFillRect) ? DrawOp::FillRect : DrawOp::DrawRect;
-            cmd.x = static_cast<int16_t>(asInt(arg(0)));
-            cmd.y = static_cast<int16_t>(asInt(arg(1)));
-            cmd.w = static_cast<int16_t>(asInt(arg(2)));
-            cmd.h = static_cast<int16_t>(asInt(arg(3)));
-            cmd.color = resolveColor565(host, *this, arg(4));
-            dl_.push(cmd);
-            return Value::nil();
-        }
-        case KbcSys::GfxFillRound:
-        case KbcSys::GfxDrawRound: {
-            DrawCmd cmd{};
-            cmd.op = (sysId == KbcSys::GfxFillRound) ? DrawOp::FillRound : DrawOp::DrawRound;
-            cmd.x = static_cast<int16_t>(asInt(arg(0)));
-            cmd.y = static_cast<int16_t>(asInt(arg(1)));
-            cmd.w = static_cast<int16_t>(asInt(arg(2)));
-            cmd.h = static_cast<int16_t>(asInt(arg(3)));
-            cmd.p1 = static_cast<int16_t>(asInt(arg(4)));
-            cmd.color = resolveColor565(host, *this, arg(5));
-            dl_.push(cmd);
-            return Value::nil();
-        }
-        case KbcSys::GfxFillCircle:
-        case KbcSys::GfxDrawCircle: {
-            DrawCmd cmd{};
-            cmd.op = (sysId == KbcSys::GfxFillCircle) ? DrawOp::FillCircle : DrawOp::DrawCircle;
-            cmd.x = static_cast<int16_t>(asInt(arg(0)));
-            cmd.y = static_cast<int16_t>(asInt(arg(1)));
-            cmd.w = static_cast<int16_t>(asInt(arg(2)));
-            cmd.color = resolveColor565(host, *this, arg(3));
-            dl_.push(cmd);
-            return Value::nil();
-        }
-        case KbcSys::GfxLine: {
-            DrawCmd cmd{};
-            cmd.op = DrawOp::Line;
-            cmd.x = static_cast<int16_t>(asInt(arg(0)));
-            cmd.y = static_cast<int16_t>(asInt(arg(1)));
-            cmd.w = static_cast<int16_t>(asInt(arg(2)));
-            cmd.h = static_cast<int16_t>(asInt(arg(3)));
-            cmd.color = resolveColor565(host, *this, arg(4));
-            dl_.push(cmd);
-            return Value::nil();
-        }
-        case KbcSys::GfxPixel: {
-            DrawCmd cmd{};
-            cmd.op = DrawOp::Pixel;
-            cmd.x = static_cast<int16_t>(asInt(arg(0)));
-            cmd.y = static_cast<int16_t>(asInt(arg(1)));
-            cmd.color = resolveColor565(host, *this, arg(2));
-            dl_.push(cmd);
-            return Value::nil();
-        }
-        case KbcSys::GfxText: {
-            char buf[96]{};
-            valueToStr(arg(0), buf, sizeof(buf));
-            const uint16_t off = dl_.internText(buf);
-            if (off == 0xFFFFu) return Value::nil();
-            DrawCmd cmd{};
-            cmd.op = DrawOp::Text;
-            cmd.textOff = off;
-            cmd.x = static_cast<int16_t>(asInt(arg(1)));
-            cmd.y = static_cast<int16_t>(asInt(arg(2)));
-            // Canonical signature: gfx.text(str, x, y, size?, color?, align?)
-            const Value roleVal = argc >= 4 ? arg(3) : Value::nil();
-            const Value colVal  = argc >= 5 ? arg(4) : Value::nil();
-            const bool hasColor = colVal.type != Value::Nil;
-            cmd.color = hasColor ? resolveColor565(host, *this, colVal) : 0;
-            const uint8_t role = static_cast<uint8_t>(roleVal.type != Value::Nil ? parseFontRole(*this, roleVal) : ui::FontRole::Body);
-            const uint8_t align = argc >= 6 ? parseAlign(*this, arg(5)) : 0;
-            cmd.flags = static_cast<uint8_t>((role & 0x07u) | ((align & 0x03u) << 4) | (hasColor ? 0u : 0x80u));
-            dl_.push(cmd);
-            return Value::nil();
-        }
-        case KbcSys::GfxBar: {
-            DrawCmd cmd{};
-            cmd.op = DrawOp::Bar;
-            cmd.x = static_cast<int16_t>(asInt(arg(0)));
-            cmd.y = static_cast<int16_t>(asInt(arg(1)));
-            cmd.w = static_cast<int16_t>(asInt(arg(2)));
-            cmd.h = static_cast<int16_t>(asInt(arg(3)));
-            cmd.p1 = static_cast<int16_t>(asInt(arg(4)));
-            const bool hasCol = argc >= 6 && arg(5).type != Value::Nil;
-            const bool hasBg  = argc >= 7 && arg(6).type != Value::Nil;
-            cmd.color = hasCol ? resolveColor565(host, *this, arg(5)) : 0;
-            cmd.bgColor = hasBg ? resolveColor565(host, *this, arg(6)) : 0;
-            cmd.flags = static_cast<uint8_t>((hasCol ? 0u : 0x80u) | (hasBg ? 0x40u : 0u));
-            dl_.push(cmd);
-            return Value::nil();
-        }
-        case KbcSys::GfxQr: {
-            char payload[96]{};
-            valueToStr(arg(0), payload, sizeof(payload));
-            dl_.setQr(payload);
-            DrawCmd cmd{};
-            cmd.op = DrawOp::Qr;
-            cmd.x = static_cast<int16_t>(argc >= 2 ? asInt(arg(1)) : 6);
-            cmd.y = static_cast<int16_t>(argc >= 3 ? asInt(arg(2)) : 5);
-            cmd.w = static_cast<int16_t>(argc >= 4 ? asInt(arg(3)) : 96);
-            const bool hasDark  = argc >= 5 && arg(4).type != Value::Nil;
-            const bool hasLight = argc >= 6 && arg(5).type != Value::Nil;
-            cmd.color = hasDark ? resolveColor565(host, *this, arg(4)) : 0;
-            cmd.bgColor = hasLight ? resolveColor565(host, *this, arg(5)) : 0;
-            cmd.flags = static_cast<uint8_t>((hasDark ? 0x02u : 0u) | (hasLight ? 0x01u : 0u));
-            dl_.push(cmd);
-            return Value::boolean(dl_.qrValid);
-        }
-        case KbcSys::GfxRgb565: {
-            auto clamp8 = [](int32_t v) -> uint8_t {
-                return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
-            };
-            const uint16_t c = ui::rgb565(clamp8(asInt(arg(0))), clamp8(asInt(arg(1))), clamp8(asInt(arg(2))));
-            return Value::integer(c);
-        }
-
-        // ---------------------------------------------------------------------
-        // UI (0x0010..0x0017)
-        // ---------------------------------------------------------------------
-        case KbcSys::UiToast: {
-            char msg[40]{};
-            valueToStr(arg(0), msg, sizeof(msg));
-            const ToastTone tone = argc >= 2 ? parseTone(*this, arg(1)) : ToastTone::Info;
-            host.toast(msg, tone);
-            return Value::nil();
-        }
-        case KbcSys::UiInvalidate:
-            dirty_ = true;
-            host.invalidate(Dirty::Content);
-            return Value::nil();
-        case KbcSys::UiHero: {
-            char valBuf[40]{};
-            char subBuf[48]{};
-            valueToStr(arg(0), valBuf, sizeof(valBuf));
-            if (argc >= 2 && arg(1).type != Value::Nil) valueToStr(arg(1), subBuf, sizeof(subBuf));
-            const uint16_t valOff = dl_.internText(valBuf);
-            const uint16_t subOff = dl_.internText(subBuf);
-            DrawCmd cmd{};
-            cmd.op = DrawOp::Hero;
-            cmd.textOff = valOff;
-            cmd.p1 = (subOff == 0xFFFFu) ? -1 : static_cast<int16_t>(subOff);
-            cmd.w = (argc >= 3 && arg(2).type != Value::Nil) ? static_cast<int16_t>(asInt(arg(2))) : -1;
-            if (argc >= 4 && arg(3).type != Value::Nil) {
-                cmd.flags = static_cast<uint8_t>(0x04u | (static_cast<uint32_t>(asInt(arg(3))) & 0x03u));
-            }
-            dl_.push(cmd);
-            return Value::nil();
-        }
-        case KbcSys::UiCard: {
-            DrawCmd cmd{};
-            cmd.op = DrawOp::Card;
-            if (arg(0).type == Value::StrRef) {
-                char tBuf[40]{};
-                char bBuf[64]{};
-                valueToStr(arg(0), tBuf, sizeof(tBuf));
-                if (argc >= 2 && arg(1).type != Value::Nil) valueToStr(arg(1), bBuf, sizeof(bBuf));
-                cmd.textOff = dl_.internText(tBuf);
-                const uint16_t bodyOff = dl_.internText(bBuf);
-                cmd.p1 = (bodyOff == 0xFFFFu) ? -1 : static_cast<int16_t>(bodyOff);
-                cmd.x = (argc >= 3 && arg(2).type != Value::Nil) ? static_cast<int16_t>(asInt(arg(2))) : 6;
-                cmd.y = (argc >= 4 && arg(3).type != Value::Nil) ? static_cast<int16_t>(asInt(arg(3))) : 56;
-                cmd.w = (argc >= 5 && arg(4).type != Value::Nil) ? static_cast<int16_t>(asInt(arg(4))) : 228;
-                cmd.h = (argc >= 6 && arg(5).type != Value::Nil) ? static_cast<int16_t>(asInt(arg(5))) : 40;
-                cmd.flags = 0x02u;
-            } else {
-                cmd.x = static_cast<int16_t>(asInt(arg(0)));
-                cmd.y = static_cast<int16_t>(asInt(arg(1)));
-                cmd.w = static_cast<int16_t>(asInt(arg(2)));
-                cmd.h = static_cast<int16_t>(asInt(arg(3)));
-                cmd.flags = (argc >= 5 && isTruthy(arg(4))) ? 0x01u : 0x00u;
-            }
-            dl_.push(cmd);
-            return Value::nil();
-        }
-        case KbcSys::UiFooter: {
-            if (footer_.update(argc, [&](size_t i, char* dest, size_t size) {
-                valueToStr(args[i], dest, size);
-            })) {
-                for (uint8_t i = 0; i < footer_.count; ++i) {
-                    footerHints_[i] = {footer_.keys[i], footer_.label(i)};
-                }
-                host.invalidate(Dirty::Footer);
-            }
-            return Value::nil();
-        }
-        case KbcSys::UiTheme:
-            if (argc == 0) return Value::integer(host.services().config.themeIndex);
-            return Value::integer(themeColorByToken(host, *this, arg(0)));
-        case KbcSys::UiWidth:
-            return Value::integer(host.profile().width);
-        case KbcSys::UiHeight:
-            return Value::integer(host.profile().contentH());
-
-        // ---------------------------------------------------------------------
         // Input (0x001A..0x001D)
         // ---------------------------------------------------------------------
-        case KbcSys::InputKind:
-            return allocDynStr(actionKindToStr(lastActionKind_));
-        case KbcSys::InputCh: {
-            if (lastActionCh_ == 0) return allocDynStr("", 0);
-            char s[2] = {lastActionCh_, '\0'};
-            return allocDynStr(s, 1);
-        }
-        case KbcSys::InputRepeat:
-            return Value::boolean(lastActionRepeat_);
         case KbcSys::InputG0:
             return Value::boolean(digitalRead(BoardPins::kBtnG0) == LOW);
 
@@ -659,19 +323,7 @@ Value KraxVm::dispatchSyscall(ui::UiHost& host, uint16_t sysId, const Value* arg
             const uint8_t r = c8(asInt(arg(0)));
             const uint8_t g = c8(asInt(arg(1)));
             const uint8_t b = c8(asInt(arg(2)));
-            if ((r | g | b) != 0) {
-                if (!hw_.ledAcquired) {
-                    host.applyBrightness(100);
-                    hw_.ledAcquired = true;
-                }
-                neopixelWrite(BoardPins::kRgbLed, r, g, b);
-            } else {
-                neopixelWrite(BoardPins::kRgbLed, 0, 0, 0);
-                if (hw_.ledAcquired) {
-                    host.applyBrightness(host.services().config.brightness);
-                    hw_.ledAcquired = false;
-                }
-            }
+            setLed(host, hw_.ledAcquired, r, g, b);
             return Value::nil();
         }
         case KbcSys::LedHsv: {
@@ -687,19 +339,11 @@ Value KraxVm::dispatchSyscall(ui::UiHost& host, uint16_t sysId, const Value* arg
             }
             uint8_t r = 0, g = 0, b = 0;
             hsvToRgb(h, s, v, r, g, b);
-            if (!hw_.ledAcquired && (r | g | b) != 0) {
-                host.applyBrightness(100);
-                hw_.ledAcquired = true;
-            }
-            neopixelWrite(BoardPins::kRgbLed, r, g, b);
+            setLed(host, hw_.ledAcquired, r, g, b);
             return Value::nil();
         }
         case KbcSys::LedOff:
-            neopixelWrite(BoardPins::kRgbLed, 0, 0, 0);
-            if (hw_.ledAcquired) {
-                host.applyBrightness(host.services().config.brightness);
-                hw_.ledAcquired = false;
-            }
+            setLed(host, hw_.ledAcquired, 0, 0, 0);
             return Value::nil();
 
         // ---------------------------------------------------------------------
@@ -709,18 +353,15 @@ Value KraxVm::dispatchSyscall(ui::UiHost& host, uint16_t sysId, const Value* arg
             stopMicRx(hal.i2c, hw_.micActive);
             const int32_t hz = asInt(arg(0));
             const int32_t ms = argc >= 2 ? asInt(arg(1)) : 80;
-            const int32_t vol = argc >= 3 ? asInt(arg(2)) : 65;
+            const int32_t vol = argc >= 3 ? asInt(arg(2)) : (hal.audio.ready() ? hal.audio.volume() : 65);
             const uint8_t vClamp = static_cast<uint8_t>(vol < 0 ? 0 : (vol > 100 ? 100 : vol));
             if (!hal.audio.ready()) {
                 if (!hal.audio.begin(hal.i2c, vClamp)) return Value::boolean(false);
-            } else if (argc >= 3) {
-                hal.audio.setVolume(vClamp);
             }
             hw_.audioAcquired = true;
             const uint16_t fClamp = static_cast<uint16_t>(hz < 120 ? 120 : (hz > 12000 ? 12000 : hz));
             const uint16_t dClamp = static_cast<uint16_t>(ms < 10 ? 10 : (ms > 500 ? 500 : ms));
-            hal.audio.playTone(fClamp, dClamp);
-            return Value::boolean(true);
+            return Value::boolean(hal.audio.playTone(fClamp, dClamp, vClamp));
         }
         case KbcSys::AudioStop:
             hal.audio.end();
@@ -844,151 +485,6 @@ Value KraxVm::dispatchSyscall(ui::UiHost& host, uint16_t sysId, const Value* arg
             const auto st = hal.power.telemetry().state;
             return Value::boolean(st == PowerState::Charging || st == PowerState::UsbOrFull);
         }
-        case KbcSys::PowerKeepAwake:
-            keepAwake_ = argc >= 1 ? isTruthy(arg(0)) : true;
-            return Value::boolean(keepAwake_);
-
-        // ---------------------------------------------------------------------
-        // Sys & Store (0x0040..0x0045)
-        // ---------------------------------------------------------------------
-        case KbcSys::SysMillis:
-            return Value::integer(static_cast<int32_t>(millis() - debug.pauseTime));
-        case KbcSys::SysHeapFree:
-            return Value::integer(static_cast<int32_t>(ESP.getFreeHeap()));
-        case KbcSys::SysFw:
-            return allocDynStr(FirmwareInfo::kVersion);
-        case KbcSys::SysExit:
-            requestStop();
-            return Value::nil();
-        case KbcSys::StoreGet:
-        case KbcSys::StoreSet: {
-            const bool read = sysId == KbcSys::StoreGet;
-            const Value missing = read ? (argc >= 2 ? arg(1) : Value::nil()) : Value::boolean(false);
-            if (!store_) store_.reset(new (std::nothrow) AddonStore);
-            if (!store_) return missing;
-
-            AddonStoreFile file(slug_);
-            char key[AddonStore::kKeyBytes + 1]{};
-            char val[AddonStore::kValueBytes + 1]{};
-            if (arg(0).type == Value::StrRef && strlen(resolveStr(arg(0))) >= sizeof(key)) return missing;
-            valueToStr(arg(0), key, sizeof(key));
-            if (read) return store_->get(file, key, val) ? allocDynStr(val) : missing;
-            if (arg(1).type == Value::Nil) return Value::boolean(store_->set(file, key, nullptr));
-            if (arg(1).type == Value::StrRef && strlen(resolveStr(arg(1))) >= sizeof(val)) return missing;
-            valueToStr(arg(1), val, sizeof(val));
-            return Value::boolean(store_->set(file, key, val));
-        }
-
-        // ---------------------------------------------------------------------
-        // Math & Str (0x0048..0x0053)
-        // ---------------------------------------------------------------------
-        case KbcSys::MathSin:
-            return Value::floating(sinf(asFloat(arg(0))));
-        case KbcSys::MathCos:
-            return Value::floating(cosf(asFloat(arg(0))));
-        case KbcSys::MathSqrt: {
-            const float x = asFloat(arg(0));
-            return Value::floating(x > 0.0f ? sqrtf(x) : 0.0f);
-        }
-        case KbcSys::MathAbs: {
-            if (arg(0).type == Value::Float) return Value::floating(fabsf(arg(0).f));
-            const int32_t v = asInt(arg(0));
-            return Value::integer(v < 0 ? (v == INT32_MIN ? INT32_MAX : -v) : v);
-        }
-        case KbcSys::MathMin:
-            if (arg(0).type == Value::Float || arg(1).type == Value::Float) {
-                const float a = asFloat(arg(0)), b = asFloat(arg(1));
-                return Value::floating(a < b ? a : b);
-            }
-            {
-                const int32_t a = asInt(arg(0)), b = asInt(arg(1));
-                return Value::integer(a < b ? a : b);
-            }
-        case KbcSys::MathMax:
-            if (arg(0).type == Value::Float || arg(1).type == Value::Float) {
-                const float a = asFloat(arg(0)), b = asFloat(arg(1));
-                return Value::floating(a > b ? a : b);
-            }
-            {
-                const int32_t a = asInt(arg(0)), b = asInt(arg(1));
-                return Value::integer(a > b ? a : b);
-            }
-        case KbcSys::MathRand: {
-            const uint32_t r = esp_random();
-            if (argc == 0) {
-                return Value::floating(static_cast<float>(r >> 8) / 16777216.0f);
-            }
-            if (argc == 1) {
-                const int32_t n = asInt(arg(0));
-                if (n <= 1) return Value::integer(0);
-                return Value::integer(static_cast<int32_t>(r % static_cast<uint32_t>(n)));
-            }
-            const int32_t lo = asInt(arg(0));
-            const int32_t hi = asInt(arg(1));
-            if (hi <= lo) return Value::integer(lo);
-            const uint32_t span = static_cast<uint32_t>(hi) - static_cast<uint32_t>(lo) + 1u;
-            // A wrapped span of 0 represents the full 32-bit range.
-            return Value::integer(static_cast<int32_t>(static_cast<uint32_t>(lo) + (span ? r % span : r)));
-        }
-        case KbcSys::MathFloor:
-            if (arg(0).type == Value::Int) return arg(0);
-            return Value::integer(asInt(Value::floating(floorf(asFloat(arg(0))))));
-        case KbcSys::StrLen:
-            if (arg(0).type == Value::ArrRef) {
-                const VmArray* arr = getArray(arg(0));
-                return Value::integer(arr ? arr->len : 0);
-            }
-            if (arg(0).type == Value::StrRef) {
-                return Value::integer(static_cast<int32_t>(strlen(resolveStr(arg(0)))));
-            }
-            return Value::integer(0);
-        case KbcSys::StrSub: {
-            const char* s = resolveStr(arg(0));
-            const size_t slen = strlen(s);
-            int32_t startCp = argc >= 2 ? asInt(arg(1)) : 0;
-            if (startCp < 0) startCp = 0;
-            const size_t startByte = utf8::offset(s, startCp);
-            if (startByte >= slen) return allocDynStr("", 0);
-            if (argc < 3) {
-                return allocDynStr(s + startByte, slen - startByte);
-            }
-            const int32_t reqCp = asInt(arg(2));
-            if (reqCp <= 0) return allocDynStr("", 0);
-            const size_t takeBytes = utf8::offset(s + startByte, reqCp);
-            return allocDynStr(s + startByte, takeBytes);
-        }
-        case KbcSys::StrNum: {
-            const Value v = arg(0);
-            if (v.type == Value::Int || v.type == Value::Float) return v;
-            if (v.type == Value::Bool) return Value::integer(v.i ? 1 : 0);
-            if (v.type != Value::StrRef) return Value::nil();
-            const char* s = resolveStr(v);
-            if (!s || !s[0]) return Value::nil();
-            while (isspace(static_cast<unsigned char>(*s))) ++s;
-            const char* digits = s + (*s == '-' || *s == '+' ? 1 : 0);
-            const bool hex = digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X');
-            char* endp = nullptr;
-            errno = 0;
-            Value result;
-            if (!hex && strpbrk(s, ".eE")) {
-                const float f = strtof(s, &endp);
-                if (!isfinite(f)) return Value::nil();
-                result = Value::floating(f);
-            } else {
-                const long n = strtol(s, &endp, hex ? 16 : 10);
-                if (errno == ERANGE || n < INT32_MIN || n > INT32_MAX) return Value::nil();
-                result = Value::integer(static_cast<int32_t>(n));
-            }
-            if (endp == s) return Value::nil();
-            while (isspace(static_cast<unsigned char>(*endp))) ++endp;
-            return *endp ? Value::nil() : result;
-        }
-        case KbcSys::StrStr: {
-            char buf[96]{};
-            valueToStr(arg(0), buf, sizeof(buf));
-            return allocDynStr(buf);
-        }
-
         // ---------------------------------------------------------------------
         // Grove GPIO (allowlisted G1/G2) & I2C (Wire1 G2/G1) (0x0058..0x005E)
         // ---------------------------------------------------------------------

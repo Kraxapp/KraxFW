@@ -3,6 +3,7 @@
 #include "ui/Components.hpp"
 #include "ui/Screen.hpp"
 #include "vm/KraxVm.hpp"
+#include <memory>
 #include <cstddef>
 #include <cstdint>
 
@@ -72,7 +73,7 @@ private:
     bool         kbcValid_ = false;
     bool         kbcRawKeys_ = false;
 
-    vm::KraxVm*  vm_ = nullptr;
+    std::unique_ptr<vm::KraxVm> vm_;
     uint32_t     lastVmTickMs_ = 0;
     uint32_t     lastLoadChipMs_ = 0;
     bool         backHeld_ = false;

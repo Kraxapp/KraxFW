@@ -71,3 +71,14 @@ jobs:
         run: |
           pio run -e cardputer-adv
           python test/host/check_image.py
+
+      - name: Compare native KraxVM and preview using the board QR encoder
+        run: |
+          D="$RUNNER_TEMP"
+          lgfx=.pio/libdeps/cardputer-adv/LovyanGFX/src
+          gcc -std=gnu17 -fsanitize=address,undefined -fno-omit-frame-pointer -c "$lgfx/lgfx/utility/lgfx_qrcode.c" -o "$D/qr.o"
+          g++ -std=gnu++17 -Wall -Wextra -Werror -Itest/host/vm/stub -Isrc -Iinclude -I"$lgfx" -DKRAX_LOG_LEVEL=0 \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            src/vm/KraxVm.cpp src/vm/KraxVmBuiltins.cpp src/vm/KraxVmDrawing.cpp \
+            src/vm/KraxVmFiles.cpp src/vm/KraxVmMath.cpp test/host/vm/main.cpp "$D/qr.o" -o "$D/vm"
+          UBSAN_OPTIONS=halt_on_error=1 node --experimental-strip-types test/host/vm/fixtures.mjs "$D/vm"

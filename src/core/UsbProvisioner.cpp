@@ -126,6 +126,7 @@ void UsbProvisioner::sendHello(const ServiceHub& services) {
         "\"ota_slot\":\"%s\",\"boot_slot\":\"%s\",\"ota_state\":\"%s\",\"last_invalid_slot\":\"%s\","
         "\"boot_ok\":%s,\"reset_reason\":\"%s\",\"ota_capacity\":%u,"
         "\"heap_free\":%u,\"heap_min\":%u,\"loop_stack_min\":%u,\"cpu_pct\":%u,"
+        "\"loop_busy_us\":%u,\"loop_period_us\":%u,"
         "\"vm_active\":%s,\"vm_load_pct\":%u,\"vm_frame_us\":%u,\"vm_peak_gas\":%u,"
         "\"fs_ready\":%s,\"fs_total\":%u,\"fs_used\":%u,\"wifi_saved_count\":%u,"
         "\"wifi_connected\":%s,\"wifi_ssid\":\"%s\",\"wifi_ip\":\"%s\","
@@ -137,7 +138,8 @@ void UsbProvisioner::sendHello(const ServiceHub& services) {
         boot.runningSlot, boot.bootSlot, boot.imageState, boot.lastInvalidSlot,
         boolean(boot.ready), boot.resetReason, static_cast<unsigned>(boot.updateCapacity),
         static_cast<unsigned>(mem.freeHeap), static_cast<unsigned>(mem.minFreeHeap),
-        static_cast<unsigned>(mem.stackFreeBytes), load.cpuPct, boolean(load.vmActive), load.vmLoadPct,
+        static_cast<unsigned>(mem.stackFreeBytes), load.cpuPct, load.loopBusyUs, load.loopPeriodUs,
+        boolean(load.vmActive), load.vmLoadPct,
         static_cast<unsigned>(load.vmFrameUs), static_cast<unsigned>(load.vmPeakGas),
         boolean(fsOk), static_cast<unsigned>(fsTotal), static_cast<unsigned>(fsUsed),
         static_cast<unsigned>(services.net.savedCount()), boolean(services.net.isConnected()), escSsid,
@@ -261,7 +263,7 @@ void UsbProvisioner::handleAddonList(const char* line) {
     if (LittleFS.exists("/addons")) {
         File dir = LittleFS.open("/addons");
         if (!dir || !dir.isDirectory()) return sendError("addon_list_failed");
-        uint8_t crcBuf[256];
+        uint8_t* const crcBuf = rx_.borrowChunkBuffer();
         for (File file = dir.openNextFile(); file; file = dir.openNextFile()) {
             char slug[41];
             if (file.isDirectory() || !vm::addonSlug(file.name(), slug)) continue;
@@ -271,7 +273,7 @@ void UsbProvisioner::handleAddonList(const char* line) {
             item.size = file.size();
             size_t remaining = item.size;
             while (remaining) {
-                const size_t n = file.read(crcBuf, remaining < sizeof(crcBuf) ? remaining : sizeof(crcBuf));
+                const size_t n = file.read(crcBuf, remaining < usb::kMaxChunkBytes ? remaining : usb::kMaxChunkBytes);
                 if (!n || n > remaining) return sendError("addon_read_failed");
                 item.crc = json_mini::crc32Update(item.crc, crcBuf, n);
                 remaining -= n;
@@ -286,14 +288,13 @@ void UsbProvisioner::handleAddonList(const char* line) {
                   static_cast<unsigned>(total),
                   hasMore ? "true" : "false");
 
-    char escSlug[88]{};
+    // addonSlug has already restricted names to a safe ASCII alphabet.
     char crcHex[9]{};
     for (size_t i = 0; i < pageCount; ++i) {
         if (i > 0) Serial.print(',');
-        json_mini::jsonEscape(entries[i].slug, escSlug, sizeof(escSlug));
         json_mini::crc32Hex(entries[i].crc, crcHex);
         Serial.printf("{\"slug\":\"%s\",\"ext\":\"%s\",\"size\":%u,\"crc32\":\"%s\"}",
-                      escSlug,
+                      entries[i].slug,
                       "kbc",
                       static_cast<unsigned>(entries[i].size),
                       crcHex);

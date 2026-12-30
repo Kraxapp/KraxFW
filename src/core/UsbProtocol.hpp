@@ -37,6 +37,13 @@ public:
         if ((length_ || error_ != Event::None) && now - lastRx_ >= 3000u) reset();
     }
     char* line() { return bytes_; }
+
+    // Only borrow this after parsing the last command field. Reset wipes
+    // both the original request and any bytes filled from the file.
+    uint8_t* borrowChunkBuffer() {
+        if (length_ < kMaxChunkBytes) length_ = kMaxChunkBytes;
+        return reinterpret_cast<uint8_t*>(bytes_);
+    }
 private:
     char bytes_[kLineBytes]{};
     size_t length_ = 0;

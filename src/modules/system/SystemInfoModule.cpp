@@ -77,7 +77,7 @@ void SystemInfoModule::onRender(AppContext& ctx, ui::BandPainter& p) {
                  static_cast<unsigned>(load.cpuPct),
                  static_cast<unsigned long>(busyTenths / 10u),
                  static_cast<unsigned long>(busyTenths % 10u));
-        ui::drawKeyValueRow(p, t, card.x + 11, card.y + 42, card.w - 22, "CPU Load", val, cpuCol);
+        ui::drawKeyValueRow(p, t, card.x + 11, card.y + 42, card.w - 22, "Main loop", val, cpuCol);
         ui::drawProgressBar(p, t, {static_cast<int16_t>(card.x + 11), static_cast<int16_t>(card.y + 51),
                                    static_cast<int16_t>(card.w - 22), 4}, load.cpuPct, cpuCol);
 

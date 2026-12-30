@@ -1,12 +1,9 @@
 #include "KraxVm.hpp"
-#include "KbcFile.hpp"
+#include "KbcValidator.hpp"
+#include "AddonPaths.hpp"
 #include "core/Utf8.hpp"
 #include "core/Logger.hpp"
 #include "core/MemoryStats.hpp"
-#include "ui/Components.hpp"
-#include "ui/Layout.hpp"
-#include <Arduino.h>
-#include <esp_timer.h>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -60,9 +57,8 @@ inline uint32_t fnvMix(uint32_t h, const void* data, size_t len) {
 void DisplayList::clear() {
     count = 0;
     textUsed = 0;
-    qrValid = false;
+    qrMask = 0;
     overflow = false;
-    qr = QRCode{};
 }
 
 uint16_t DisplayList::internText(const char* s) {
@@ -89,30 +85,14 @@ bool DisplayList::push(const DrawCmd& cmd) {
     return true;
 }
 
-bool DisplayList::setQr(const char* payload) {
-    qrValid = false;
-    qr = QRCode{};
-    if (!payload || !payload[0]) return false;
-    for (uint8_t ver = 1; ver <= 4; ++ver) {
-        if (lgfx_qrcode_getBufferSize(ver) > kQrBufSize) break;
-        memset(qrBuf, 0, sizeof(qrBuf));
-        QRCode cand{};
-        if (lgfx_qrcode_initText(&cand, qrBuf, ver, ECC_LOW, payload) == 0) {
-            qr = cand;
-            qrValid = true;
-            return true;
-        }
-    }
-    return false;
-}
-
 uint32_t DisplayList::digest() const {
     uint32_t h = 2166136261u;
     h = fnvMix(h, &count, sizeof(count));
     if (count > 0) h = fnvMix(h, cmds, count * sizeof(DrawCmd));
     if (textUsed > 0) h = fnvMix(h, textPool, textUsed);
-    h = fnvMix(h, &qrValid, sizeof(qrValid));
-    if (qrValid) h = fnvMix(h, qrBuf, sizeof(qrBuf));
+    for (size_t i = 0; i < kKbcMaxDrawQrCodes; ++i) {
+        if (qrMask & (1u << i)) h = fnvMix(h, qr[i].modules, sizeof(qr[i].modules));
+    }
     return h;
 }
 
@@ -121,16 +101,13 @@ uint32_t DisplayList::digest() const {
 // =============================================================================
 
 KraxVm::~KraxVm() {
-    unload(nullptr);
+    unload();
 }
 
-void KraxVm::unload(ui::UiHost* host) {
+void KraxVm::unload() {
+    // Cleanup must run to completion even if the last hook was paused.
     debug = {};
-    if (mounted_ && host) {
-        unmount(*host);
-    } else if (host) {
-        releaseAllHardware(*host);
-    }
+    if (mountedHost_) unmount(*mountedHost_);
     store_.reset();
     bin_.reset();
     clearVmLoad();
@@ -139,27 +116,21 @@ void KraxVm::unload(ui::UiHost* host) {
     strPool_ = nullptr;
     code_ = nullptr;
     header_ = {};
-    mounted_ = false;
+    lastActionKind_ = 0;
+    lastActionCh_ = 0;
+    lastActionRepeat_ = false;
     halted_ = false;
     stopRequested_ = false;
     keepAwake_ = false;
     dirty_ = false;
     footer_.count = 0;
     dl_.clear();
-}
-
-bool KraxVm::loadFromFile(const char* path, const char* slug) {
-    unload(nullptr);
-    KbcFile file;
-    if (const char* reason = file.read(path)) {
-        setError(reason);
-        return false;
-    }
-    return install(std::move(file.bytes), file.size, slug);
+    for (auto& qr : dl_.qr) qr = {};
 }
 
 bool KraxVm::load(const uint8_t* bytes, size_t size, const char* slug) {
-    unload(nullptr);
+    if (isMounted()) return false;
+    unload();
     if (!bytes || size < sizeof(KbcHeader) || size > kKbcMaxFileSize) {
         setError("Bad size");
         return false;
@@ -180,8 +151,12 @@ bool KraxVm::install(std::unique_ptr<uint8_t[]> bytes, size_t size, const char* 
         setError(reason);
         return false;
     }
+    if (!validSlug(slug)) {
+        setError("Bad app name");
+        return false;
+    }
     bin_ = std::move(bytes);
-    snprintf(slug_, sizeof(slug_), "%s", (slug && slug[0]) ? slug : "app");
+    if (slug != slug_) strcpy(slug_, slug);
     memcpy(&header_, bin_.get(), sizeof(header_));
     strOffsets_ = reinterpret_cast<const uint16_t*>(bin_.get() + sizeof(header_));
     funcs_ = reinterpret_cast<const KbcFuncDesc*>(bin_.get() + layout.functions);
@@ -435,7 +410,7 @@ int32_t KraxVm::asInt(const Value& v) {
     switch (v.type) {
         case Value::Int:   return v.i;
         case Value::Float:
-            if (isnan(v.f)) return 0;
+            if (std::isnan(v.f)) return 0;
             if (v.f >= 2147483648.0f) return INT32_MAX;
             if (v.f <= -2147483648.0f) return INT32_MIN;
             return static_cast<int32_t>(v.f);
@@ -458,7 +433,7 @@ bool KraxVm::isTruthy(const Value& v) {
         case Value::Nil:   return false;
         case Value::Bool:  return v.i != 0;
         case Value::Int:   return v.i != 0;
-        case Value::Float: return v.f != 0.0f && !isnan(v.f);
+        case Value::Float: return v.f != 0.0f && !std::isnan(v.f);
         default:           return true;
     }
 }
@@ -476,8 +451,8 @@ void KraxVm::valueToStr(const Value& v, char* out, size_t maxLen) const {
             snprintf(out, maxLen, "%ld", static_cast<long>(v.i));
             break;
         case Value::Float:
-            if (isnan(v.f)) snprintf(out, maxLen, "nan");
-            else if (isinf(v.f)) snprintf(out, maxLen, "%s", v.f < 0 ? "-inf" : "inf");
+            if (std::isnan(v.f)) snprintf(out, maxLen, "nan");
+            else if (std::isinf(v.f)) snprintf(out, maxLen, "%s", v.f < 0 ? "-inf" : "inf");
             else if (fabsf(v.f) < 2147483520.0f && fabsf(v.f - roundf(v.f)) < 1e-5f) {
                 snprintf(out, maxLen, "%ld", static_cast<long>(lroundf(v.f)));
             } else {
@@ -531,57 +506,52 @@ Value KraxVm::binaryArith(KbcOp op, const Value& a, const Value& b) {
             default:         return Value::nil();
         }
     }
-    const int64_t ia = asInt(a);
-    const int64_t ib = asInt(b);
+    const int32_t ia = asInt(a), ib = asInt(b);
+    const auto ua = static_cast<uint32_t>(ia);
+    const auto ub = static_cast<uint32_t>(ib);
+    // Word arithmetic wraps. INT_MIN % -1 must not enter the signed
+    // divide instruction, whose corresponding quotient cannot fit.
     switch (op) {
-        case KbcOp::Add: return Value::integer(static_cast<int32_t>(ia + ib));
-        case KbcOp::Sub: return Value::integer(static_cast<int32_t>(ia - ib));
-        case KbcOp::Mul: return Value::integer(static_cast<int32_t>(ia * ib));
-        case KbcOp::Mod: return Value::integer(ib == 0 ? 0 : static_cast<int32_t>(ia % ib));
+        case KbcOp::Add: return Value::integer(static_cast<int32_t>(ua + ub));
+        case KbcOp::Sub: return Value::integer(static_cast<int32_t>(ua - ub));
+        case KbcOp::Mul: return Value::integer(static_cast<int32_t>(ua * ub));
+        case KbcOp::Mod: return Value::integer(ib == 0 || ib == -1 ? 0 : ia % ib);
         default:         return Value::nil();
     }
 }
 
-Value KraxVm::binaryCmp(KbcOp op, const Value& a, const Value& b) const {
-    auto isNum = [](const Value& v) { return v.type == Value::Int || v.type == Value::Float; };
-    if (op == KbcOp::Eq || op == KbcOp::Neq) {
-        bool eq = false;
-        if (a.type == Value::Nil && b.type == Value::Nil) {
-            eq = true;
-        } else if (a.type == Value::Bool && b.type == Value::Bool) {
-            eq = (a.i == b.i);
-        } else if (isNum(a) && isNum(b)) {
-            const double da = (a.type == Value::Int) ? static_cast<double>(a.i) : static_cast<double>(a.f);
-            const double db = (b.type == Value::Int) ? static_cast<double>(b.i) : static_cast<double>(b.f);
-            eq = (da == db);
-        } else if (a.type == Value::StrRef && b.type == Value::StrRef) {
-            eq = (strcmp(resolveStr(a), resolveStr(b)) == 0);
-        } else if (a.type == Value::ArrRef && b.type == Value::ArrRef) {
-            eq = (a.u == b.u);
-        }
-        return Value::boolean(op == KbcOp::Eq ? eq : !eq);
-    }
-
-    if (a.type == Value::StrRef && b.type == Value::StrRef) {
-        const int cmp = strcmp(resolveStr(a), resolveStr(b));
-        switch (op) {
-            case KbcOp::Lt: return Value::boolean(cmp < 0);
-            case KbcOp::Le: return Value::boolean(cmp <= 0);
-            case KbcOp::Gt: return Value::boolean(cmp > 0);
-            case KbcOp::Ge: return Value::boolean(cmp >= 0);
-            default:        return Value::boolean(false);
-        }
-    }
-
-    const double da = (a.type == Value::Int) ? static_cast<double>(a.i) : static_cast<double>(asFloat(a));
-    const double db = (b.type == Value::Int) ? static_cast<double>(b.i) : static_cast<double>(asFloat(b));
+namespace {
+template<class T>
+Value compare(KbcOp op, T a, T b) {
     switch (op) {
-        case KbcOp::Lt: return Value::boolean(da < db);
-        case KbcOp::Le: return Value::boolean(da <= db);
-        case KbcOp::Gt: return Value::boolean(da > db);
-        case KbcOp::Ge: return Value::boolean(da >= db);
-        default:        return Value::boolean(false);
+        case KbcOp::Eq:  return Value::boolean(a == b);
+        case KbcOp::Neq: return Value::boolean(a != b);
+        case KbcOp::Lt:  return Value::boolean(a < b);
+        case KbcOp::Le:  return Value::boolean(a <= b);
+        case KbcOp::Gt:  return Value::boolean(a > b);
+        case KbcOp::Ge:  return Value::boolean(a >= b);
+        default:         return Value::boolean(false);
     }
+}
+} // namespace
+
+Value KraxVm::binaryCmp(KbcOp op, const Value& a, const Value& b) const {
+    // Keep integer loop tests on the CPU's native path. Mixed comparisons
+    // preserve all 32 integer bits, including values above 2^24.
+    if (a.type == Value::Int && b.type == Value::Int) return compare(op, a.i, b.i);
+    if (a.type == Value::Float && b.type == Value::Float) return compare(op, a.f, b.f);
+    if (a.type == Value::StrRef && b.type == Value::StrRef) {
+        return compare(op, strcmp(resolveStr(a), resolveStr(b)), 0);
+    }
+    const auto isNum = [](const Value& v) { return v.type == Value::Int || v.type == Value::Float; };
+    if ((op == KbcOp::Eq || op == KbcOp::Neq) && !(isNum(a) && isNum(b))) {
+        const bool same = a.type == b.type && (a.type == Value::Nil ||
+            (a.type == Value::Bool && a.i == b.i) || (a.type == Value::ArrRef && a.u == b.u));
+        return Value::boolean(op == KbcOp::Eq ? same : !same);
+    }
+    const double left = a.type == Value::Int ? static_cast<double>(a.i) : static_cast<double>(asFloat(a));
+    const double right = b.type == Value::Int ? static_cast<double>(b.i) : static_cast<double>(asFloat(b));
+    return compare(op, left, right);
 }
 
 Value KraxVm::binaryBit(KbcOp op, const Value& a, const Value& b) const {
@@ -598,13 +568,14 @@ Value KraxVm::binaryBit(KbcOp op, const Value& a, const Value& b) const {
     }
 }
 
-bool KraxVm::invokeHook(ui::UiHost& host, uint16_t funcIdx, const Value* args, uint8_t argc) {
+bool KraxVm::invokeHook(ui::UiHost& host, Hook role, uint16_t funcIdx, const Value* args, uint8_t argc) {
     if (!bin_ || hasError() || stopRequested_ || funcIdx == kKbcInvalidFunc) return false;
     if (funcIdx >= header_.funcCount) {
         setError("Bad hook");
         return false;
     }
 
+    activeHook_ = role;
     const KbcFuncDesc& entryFn = funcs_[funcIdx];
     const uint8_t slotCount = entryFn.localCount >= entryFn.argCount ? entryFn.localCount : entryFn.argCount;
     static_assert(kMaxLocals >= 256u, "kMaxLocals must fit uint8_t slotCount");
@@ -631,37 +602,45 @@ bool KraxVm::readDebugSlot(bool local, uint16_t slot, char* out, size_t size) co
 
 void KraxVm::continueDebug(ui::UiHost& host) {
     if (!debug.resume || !frameDepth_) return;
-    debug.pauseTime += millis() - debug.pauseStart;
+    debug.pauseTime += host.nowMs() - debug.pauseStart;
     debug.resume = debug.paused = false;
-    const uint16_t root = frames_[0].funcIdx;
+    // An explicit KASM .entry can share an index with any hook. Resume
+    // by the phase that was suspended, never by the function number.
+    const Hook role = activeHook_;
     execute(host, debug.pc, debug.gas, true);
-    if (!debug.paused && !hasError() && !stopRequested_ &&
-        root == header_.initFn && header_.fnMount != kKbcInvalidFunc) {
-        invokeHook(host, header_.fnMount, nullptr, 0);
-    }
-    completeFrame(host, root != header_.fnDraw && root != header_.fnUnmount);
+    if (debug.paused) return;
+    if (role == Hook::Init) finishMount(host);
+    else completeFrame(host, role != Hook::Draw);
 }
 
 bool KraxVm::execute(ui::UiHost& host, uint16_t pc, uint32_t gas, bool resumed) {
     halted_ = false;
+    const auto nowUs = [] { return static_cast<uint32_t>(esp_timer_get_time()); };
+    const uint32_t startUs = nowUs() - (resumed ? debug.activeUs : 0u);
+    const auto elapsedUs = [&] { return nowUs() - startUs; };
 
     while (!halted_ && !stopRequested_ && !hasError() && frameDepth_ > 0) {
         debug.pc = pc;
         const bool stepStop = debug.step && (pc < debug.from || pc >= debug.until);
         if (debug.session && !resumed && (stepStop || debug.breakpoint == pc)) {
-            debug.pauseStart = millis();
+            debug.pauseStart = host.nowMs();
             debug.paused = true;
             debug.step = false;
             debug.gas = gas;
+            debug.activeUs = elapsedUs();
             return true;
         }
         resumed = false;
-        if (++gas > kGasLimit) {
-            lastGasUsed_ = gas;
-            if (gas > peakGas_) peakGas_ = gas;
+        if (gas >= kGasLimit) {
             setError("Gas limit");
             break;
         }
+        // Avoid a timer call per opcode. Slow syscalls are checked separately.
+        if (gas && (gas & 127u) == 0 && elapsedUs() >= kHookBudgetUs) {
+            setError("Hook time limit");
+            break;
+        }
+        ++gas;
 
         CallFrame& frame = frames_[frameDepth_ - 1];
         const KbcFuncDesc& fn = funcs_[frame.funcIdx];
@@ -856,9 +835,9 @@ bool KraxVm::execute(ui::UiHost& host, uint16_t pc, uint32_t gas, bool resumed) 
             case KbcOp::Mul:
             case KbcOp::Div:
             case KbcOp::Mod: {
-                Value b, a;
-                if (!pop(b) || !pop(a)) break;
-                push(binaryArith(op, a, b));
+                if (sp_ < frame.baseStack + 2u) { setError("Stack underflow"); break; }
+                --sp_;
+                stack_[sp_ - 1] = binaryArith(op, stack_[sp_ - 1], stack_[sp_]);
                 break;
             }
             case KbcOp::Neg: {
@@ -874,9 +853,9 @@ bool KraxVm::execute(ui::UiHost& host, uint16_t pc, uint32_t gas, bool resumed) 
             case KbcOp::Le:
             case KbcOp::Gt:
             case KbcOp::Ge: {
-                Value b, a;
-                if (!pop(b) || !pop(a)) break;
-                push(binaryCmp(op, a, b));
+                if (sp_ < frame.baseStack + 2u) { setError("Stack underflow"); break; }
+                --sp_;
+                stack_[sp_ - 1] = binaryCmp(op, stack_[sp_ - 1], stack_[sp_]);
                 break;
             }
             case KbcOp::Not: {
@@ -900,9 +879,9 @@ bool KraxVm::execute(ui::UiHost& host, uint16_t pc, uint32_t gas, bool resumed) 
             case KbcOp::Bxor:
             case KbcOp::Shl:
             case KbcOp::Shr: {
-                Value b, a;
-                if (!pop(b) || !pop(a)) break;
-                push(binaryBit(op, a, b));
+                if (sp_ < frame.baseStack + 2u) { setError("Stack underflow"); break; }
+                --sp_;
+                stack_[sp_ - 1] = binaryBit(op, stack_[sp_ - 1], stack_[sp_]);
                 break;
             }
             case KbcOp::Bnot: {
@@ -1006,6 +985,7 @@ bool KraxVm::execute(ui::UiHost& host, uint16_t pc, uint32_t gas, bool resumed) 
                 }
                 const Value ret = dispatchSyscall(host, sysId, stack_ + argStart, sysArgc);
                 sp_ = argStart;
+                if (!hasError() && !stopRequested_ && elapsedUs() >= kHookBudgetUs) setError("Hook time limit");
                 if (dl_.overflow) setError(dl_.count >= DisplayList::kMaxCmds ? "Draw limit (128)" : "Text limit (768 B)");
                 if (!stopRequested_ && !hasError()) {
                     push(ret);
@@ -1033,7 +1013,7 @@ void KraxVm::completeFrame(ui::UiHost& host, bool draw) {
     if (draw && !hasError() && !stopRequested_ && header_.fnDraw != kKbcInvalidFunc) {
         dl_.clear();
         // invokeHook initializes all missing arguments to nil.
-        invokeHook(host, header_.fnDraw, nullptr, 0);
+        invokeHook(host, Hook::Draw, header_.fnDraw);
     }
     if (hasError() || stopRequested_) {
         releaseAllHardware(host);
@@ -1048,35 +1028,25 @@ void KraxVm::completeFrame(ui::UiHost& host, bool draw) {
     }
 }
 
-bool KraxVm::mount(ui::UiHost& host, const char* slug) {
-    if (!bin_) return false;
-    if (slug && slug[0]) snprintf(slug_, sizeof(slug_), "%s", slug);
-    mounted_ = true;
+void KraxVm::finishMount(ui::UiHost& host) {
+    if (!stopRequested_ && !hasError() && header_.fnMount != kKbcInvalidFunc) {
+        invokeHook(host, Hook::Mount, header_.fnMount);
+    }
+    completeFrame(host);
+}
+
+bool KraxVm::mount(ui::UiHost& host) {
+    if (!bin_ || isMounted() || hasError()) return false;
+    mountedHost_ = &host;
     recordVmLoad(true, 0, 0, 0, 0);
     dirty_ = true;
-
-    if (header_.initFn != kKbcInvalidFunc) {
-        if (!invokeHook(host, header_.initFn, nullptr, 0)) {
-            releaseAllHardware(host);
-            return false;
-        }
-    }
-    if (debug.paused) return true;
-    if (!stopRequested_ && !hasError() && header_.fnMount != kKbcInvalidFunc) {
-        const KbcFuncDesc& fn = funcs_[header_.fnMount];
-        Value arg = Value::nil();
-        if (!invokeHook(host, header_.fnMount, &arg, fn.argCount > 0 ? 1 : 0)) {
-            releaseAllHardware(host);
-            return false;
-        }
-    }
-    if (debug.paused) return true;
-    completeFrame(host);
+    if (header_.initFn != kKbcInvalidFunc) invokeHook(host, Hook::Init, header_.initFn);
+    if (!debug.paused) finishMount(host);
     return !hasError();
 }
 
 void KraxVm::tick(ui::UiHost& host, uint32_t nowMs) {
-    if (!mounted_ || hasError() || stopRequested_) return;
+    if (mountedHost_ != &host || hasError() || stopRequested_) return;
     if (debug.paused) { continueDebug(host); return; }
     nowMs -= debug.pauseTime;
     lastGasUsed_ = 0;
@@ -1093,7 +1063,7 @@ void KraxVm::tick(ui::UiHost& host, uint32_t nowMs) {
             args[1] = Value::integer(static_cast<int32_t>(nowMs));
             argc = 2;
         }
-        invokeHook(host, header_.fnTick, args, argc);
+        invokeHook(host, Hook::Tick, header_.fnTick, args, argc);
     }
     if (debug.paused) return;
     const uint32_t tickGas = lastGasUsed_;
@@ -1111,7 +1081,7 @@ void KraxVm::tick(ui::UiHost& host, uint32_t nowMs) {
 }
 
 void KraxVm::dispatchAction(ui::UiHost& host, const ui::InputAction& action) {
-    if (!mounted_ || hasError() || stopRequested_) return;
+    if (mountedHost_ != &host || hasError() || stopRequested_) return;
 
     if (debug.paused) return;
     lastActionKind_ = static_cast<uint8_t>(action.kind);
@@ -1136,184 +1106,21 @@ void KraxVm::dispatchAction(ui::UiHost& host, const ui::InputAction& action) {
             args[2] = Value::boolean(action.repeat);
             argc = 3;
         }
-        invokeHook(host, header_.fnAction, args, argc);
+        invokeHook(host, Hook::Action, header_.fnAction, args, argc);
     }
 
     completeFrame(host);
 }
 
 void KraxVm::unmount(ui::UiHost& host) {
-    if (!mounted_) {
-        releaseAllHardware(host);
-        return;
-    }
     if (!hasError() && header_.fnUnmount != kKbcInvalidFunc) {
         // A cooperative stop ends the current hook but must still let the
         // add-on finish its normal unmount cleanup within the gas limit.
         stopRequested_ = false;
-        const KbcFuncDesc& fn = funcs_[header_.fnUnmount];
-        Value arg = Value::nil();
-        invokeHook(host, header_.fnUnmount, &arg, fn.argCount > 0 ? 1 : 0);
+        invokeHook(host, Hook::Unmount, header_.fnUnmount);
     }
-    mounted_ = false;
+    mountedHost_ = nullptr;
     releaseAllHardware(host);
-}
-
-// =============================================================================
-// Native Retained DisplayList Renderer (Zero VM execution in onDraw)
-// =============================================================================
-
-void KraxVm::renderDisplayList(const ui::UiHost& host, ui::BandPainter& p) const {
-    const auto& t = host.theme();
-    const auto& panel = host.profile().panelRect();
-    const int16_t oy = ui::Layout::kContentY;
-
-    if (hasError()) {
-        ui::drawCard(p, t, panel);
-        p.drawTextMidLeft("Add-on stopped", panel.x + 12, panel.y + 19, t.danger, ui::FontRole::Heading);
-        p.drawTextEllipsized(error_, panel.x + 12, panel.y + 43, panel.w - 24, t.textPrimary, ui::FontRole::Body);
-        char detail[40];
-        snprintf(detail, sizeof(detail), "PC %u   ·   %lu instructions", debug.pc, static_cast<unsigned long>(lastGasUsed_));
-        p.drawTextMidLeft(detail, panel.x + 12, panel.y + 60, t.textSecondary, ui::FontRole::Mono);
-        p.drawTextMidLeft("Check this step in the debugger", panel.x + 12, panel.y + 81, t.textDim, ui::FontRole::Micro);
-        return;
-    }
-
-    for (uint16_t i = 0; i < dl_.count; ++i) {
-        const DrawCmd& c = dl_.cmds[i];
-        switch (c.op) {
-            case DrawOp::Clear:
-                if (c.flags & 0x01u) {
-                    p.fillRect(0, oy, ui::Layout::kW, ui::Layout::kContentH, c.color);
-                }
-                break;
-            case DrawOp::FillRect:
-                p.fillRect(c.x, static_cast<int16_t>(oy + c.y), c.w, c.h, c.color);
-                break;
-            case DrawOp::DrawRect:
-                p.drawRect(c.x, static_cast<int16_t>(oy + c.y), c.w, c.h, c.color);
-                break;
-            case DrawOp::FillRound:
-                p.fillRoundRect(c.x, static_cast<int16_t>(oy + c.y), c.w, c.h, c.p1, c.color);
-                break;
-            case DrawOp::DrawRound:
-                p.drawRoundRect(c.x, static_cast<int16_t>(oy + c.y), c.w, c.h, c.p1, c.color);
-                break;
-            case DrawOp::FillCircle:
-                p.fillCircle(c.x, static_cast<int16_t>(oy + c.y), c.w, c.color);
-                break;
-            case DrawOp::DrawCircle:
-                p.drawCircle(c.x, static_cast<int16_t>(oy + c.y), c.w, c.color);
-                break;
-            case DrawOp::Line:
-                p.drawLine(c.x, static_cast<int16_t>(oy + c.y),
-                           c.w, static_cast<int16_t>(oy + c.h), c.color);
-                break;
-            case DrawOp::Pixel:
-                p.drawPixel(c.x, static_cast<int16_t>(oy + c.y), c.color);
-                break;
-            case DrawOp::Text: {
-                if (c.textOff >= dl_.textUsed) break;
-                const char* txt = dl_.textPool + c.textOff;
-                const uint8_t roleIdx = c.flags & 0x07u;
-                const auto role = static_cast<ui::FontRole>(roleIdx <= 5u ? roleIdx : 1u);
-                const uint8_t align = (c.flags >> 4) & 0x03u;
-                const uint16_t fg = (c.flags & 0x80u) ? t.textPrimary : c.color;
-                const int16_t ty = static_cast<int16_t>(oy + c.y);
-                if (align == 1u) {
-                    p.drawTextCentered(txt, c.x, ty, fg, role);
-                } else if (align == 2u) {
-                    p.drawTextRight(txt, c.x, ty, fg, role);
-                } else {
-                    p.drawText(txt, c.x, ty, fg, role);
-                }
-                break;
-            }
-            case DrawOp::Bar: {
-                const uint8_t pct = c.p1 < 0 ? 0 : (c.p1 > 100 ? 100 : static_cast<uint8_t>(c.p1));
-                const uint16_t col = (c.flags & 0x80u) ? t.accentBright : c.color;
-                const ui::Rect barR{c.x, static_cast<int16_t>(oy + c.y), c.w, c.h};
-                if (c.flags & 0x40u) {
-                    const int16_t rad = static_cast<int16_t>(barR.h / 2);
-                    p.fillRoundRect(barR, rad, c.bgColor);
-                    if (pct > 0) {
-                        const int16_t fillW = static_cast<int16_t>((barR.w * pct) / 100);
-                        if (fillW > 0) {
-                            p.fillRoundRect({barR.x, barR.y, fillW, barR.h}, rad, col);
-                        }
-                    }
-                } else {
-                    ui::drawProgressBar(p, t, barR, pct, col);
-                }
-                break;
-            }
-            case DrawOp::Qr: {
-                const int16_t qy = static_cast<int16_t>(oy + c.y);
-                const ui::Rect box{c.x, qy, c.w, c.w};
-                if (!p.intersects(box.y, box.h)) break;
-                const uint16_t paper = (c.flags & 0x01u) ? c.bgColor : t.qrPaper();
-                const uint16_t ink = (c.flags & 0x02u) ? c.color : t.qrInk();
-                p.fillRoundRect(box, 4, paper);
-                if (dl_.qrValid && dl_.qr.size > 0) {
-                    const int16_t avail = static_cast<int16_t>(box.w - 8);
-                    const int16_t modPx = static_cast<int16_t>(avail / dl_.qr.size);
-                    if (modPx >= 1) {
-                        const int16_t drawn = static_cast<int16_t>(dl_.qr.size * modPx);
-                        const int16_t ox = static_cast<int16_t>(box.x + (box.w - drawn) / 2);
-                        const int16_t qoy = static_cast<int16_t>(box.y + (box.w - drawn) / 2);
-                        for (uint_fast8_t my = 0; my < dl_.qr.size; ++my) {
-                            const int16_t py = static_cast<int16_t>(qoy + my * modPx);
-                            if (!p.intersects(py, modPx)) continue;
-                            for (uint_fast8_t mx = 0; mx < dl_.qr.size; ++mx) {
-                                if (lgfx_qrcode_getModule(const_cast<QRCode*>(&dl_.qr), mx, my)) {
-                                    p.fillRect(static_cast<int16_t>(ox + mx * modPx), py, modPx, modPx, ink);
-                                }
-                            }
-                        }
-                    }
-                }
-                break;
-            }
-            case DrawOp::Hero: {
-                ui::HeroBannerSpec spec{};
-                spec.valueText = (c.textOff < dl_.textUsed) ? (dl_.textPool + c.textOff) : "";
-                spec.subText = (c.p1 >= 0 && static_cast<uint16_t>(c.p1) < dl_.textUsed)
-                    ? (dl_.textPool + static_cast<uint16_t>(c.p1))
-                    : "";
-                if (c.w >= 0) {
-                    spec.hasProgress = true;
-                    spec.progressPct = c.w > 100 ? 100 : static_cast<uint8_t>(c.w);
-                }
-                if (c.flags & 0x04u) {
-                    spec.hasByteMood = true;
-                    spec.mood = static_cast<ui::ByteMood>(c.flags & 0x03u);
-                }
-                ui::drawHeroBanner(p, t, {panel.x, panel.y, panel.w, 48}, spec);
-                break;
-            }
-            case DrawOp::Card: {
-                const ui::Rect cardR{c.x, static_cast<int16_t>(oy + c.y), c.w, c.h};
-                ui::drawCard(p, t, cardR, (c.flags & 0x01u) != 0);
-                if (c.flags & 0x02u) {
-                    const char* titleTxt = (c.textOff < dl_.textUsed) ? (dl_.textPool + c.textOff) : "";
-                    const char* bodyTxt = (c.p1 >= 0 && static_cast<uint16_t>(c.p1) < dl_.textUsed)
-                        ? (dl_.textPool + static_cast<uint16_t>(c.p1))
-                        : "";
-                    if (titleTxt[0]) {
-                        p.drawTextEllipsized(titleTxt, static_cast<int16_t>(cardR.x + 8),
-                                             static_cast<int16_t>(cardR.y + 6),
-                                             static_cast<int16_t>(cardR.w - 16), t.textPrimary, ui::FontRole::Title);
-                    }
-                    if (bodyTxt[0]) {
-                        p.drawTextEllipsized(bodyTxt, static_cast<int16_t>(cardR.x + 8),
-                                             static_cast<int16_t>(cardR.y + 22),
-                                             static_cast<int16_t>(cardR.w - 16), t.textSecondary, ui::FontRole::Body);
-                    }
-                }
-                break;
-            }
-        }
-    }
 }
 
 } // namespace krax::vm

@@ -35,7 +35,7 @@ struct LoadStats {
 MemorySnapshot captureMemorySnapshot();
 uint32_t currentFreeHeap();
 
-void recordLoopTick(uint32_t busyUs, uint32_t periodUs);
+void recordLoopTick(uint32_t startUs, uint32_t endUs);
 void recordVmLoad(bool active, uint32_t gasUsed, uint32_t peakGas, uint32_t frameUs, uint8_t loadPct);
 void clearVmLoad();
 const LoadStats& currentLoadStats();

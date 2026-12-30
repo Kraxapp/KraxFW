@@ -20,6 +20,7 @@ constexpr size_t   kKbcMaxArrayLength = 32;
 constexpr size_t   kKbcMaxInstructions = 48000;
 constexpr size_t   kKbcMaxDrawCommands = 128;
 constexpr size_t   kKbcMaxDrawTextBytes = 768;
+constexpr size_t   kKbcMaxDrawQrCodes = 2;
 constexpr size_t   kKbcMaxFuncs    = 64;
 constexpr uint16_t kKbcInvalidFunc = 0xFFFFu;
 

@@ -2,16 +2,12 @@
 #include "BoardPins.hpp"
 #include "core/Logger.hpp"
 #include <Arduino.h>
-#include <cmath>
 #include <driver/i2s.h>
 
 namespace krax {
 
 namespace {
 constexpr i2s_port_t kPort = I2S_NUM_0;
-constexpr uint32_t kSampleRate = 16000;
-constexpr float kTwoPi = 6.28318530718f;
-constexpr uint16_t kMaxFrames = 768; // 48 ms at 16 kHz
 } // namespace
 
 uint8_t Audio::volumeToReg(uint8_t pct) {
@@ -63,20 +59,20 @@ bool Audio::initCodec() {
 bool Audio::begin(I2cBus& bus, uint8_t volumePct) {
     if (active_) {
         setVolume(volumePct);
-        return true;
+        return active_;
     }
     bus_ = &bus;
     volumePct_ = volumePct > 100 ? 100 : volumePct;
 
     i2s_config_t cfg{};
     cfg.mode = static_cast<i2s_mode_t>(I2S_MODE_MASTER | I2S_MODE_TX);
-    cfg.sample_rate = kSampleRate;
+    cfg.sample_rate = ToneQueue::kRate;
     cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT;
     cfg.channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT;
     cfg.communication_format = I2S_COMM_FORMAT_STAND_I2S;
     cfg.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
-    cfg.dma_buf_count = 6;
-    cfg.dma_buf_len = 128; // 768 total frames (~48 ms)
+    cfg.dma_buf_count = ToneQueue::kPages;
+    cfg.dma_buf_len = ToneQueue::kDmaPage;
     cfg.use_apll = false;
     cfg.tx_desc_auto_clear = true;
     cfg.fixed_mclk = 0;
@@ -109,8 +105,8 @@ bool Audio::begin(I2cBus& bus, uint8_t volumePct) {
     }
 
     active_ = true;
-    needsSilence_ = false;
-    toneEndMs_ = 0;
+    queue_.clear();
+    appliedVolume_ = volumePct_;
     KRAX_LOGI("AUD", "ES8311 ready (vol=%u%%)", static_cast<unsigned>(volumePct_));
     return true;
 }
@@ -126,77 +122,44 @@ void Audio::end() {
     i2s_zero_dma_buffer(kPort);
     i2s_driver_uninstall(kPort);
     active_ = false;
-    needsSilence_ = false;
-    toneEndMs_ = 0;
+    queue_.clear();
+    bus_ = nullptr;
     KRAX_LOGI("AUD", "ES8311 stopped");
+}
+
+bool Audio::applyVolume(uint8_t pct) {
+    if (appliedVolume_ == pct) return true;
+    if (!active_ || !bus_ || bus_->writeReg8(I2cAddr::kEs8311, 0x32, volumeToReg(pct)) != Error::None) return false;
+    appliedVolume_ = pct;
+    return true;
 }
 
 void Audio::setVolume(uint8_t volumePct) {
     volumePct_ = volumePct > 100 ? 100 : volumePct;
-    if (active_ && bus_) {
-        bus_->writeReg8(I2cAddr::kEs8311, 0x32, volumeToReg(volumePct_));
-    }
+    queue_.setVolume(volumePct_);
+    if (active_ && !applyVolume(volumePct_)) end();
 }
 
-void Audio::writeSilence(uint16_t frames) {
-    int32_t zeros[64 * 2]{};
-    uint16_t left = frames;
-    while (left > 0) {
-        const uint16_t chunk = left > 64 ? 64 : left;
-        size_t written = 0;
-        i2s_write(kPort, zeros, chunk * 2 * sizeof(int32_t), &written, 0);
-        const uint16_t framesWritten = static_cast<uint16_t>(written / (2 * sizeof(int32_t)));
-        if (framesWritten == 0) break;
-        left = static_cast<uint16_t>(left > framesWritten ? left - framesWritten : 0);
-    }
-}
-
-void Audio::playTone(uint16_t freqHz, uint16_t durationMs) {
-    if (!active_ || volumePct_ == 0 || freqHz < 120) return;
-    uint32_t frames = (kSampleRate * durationMs) / 1000u;
-    if (frames < 64) frames = 64;
-    if (frames > kMaxFrames) frames = kMaxFrames;
-
-    const float phaseStep = (kTwoPi * static_cast<float>(freqHz)) / static_cast<float>(kSampleRate);
-    const uint32_t fadeFrames = frames > 160 ? 64 : (frames / 3);
-    int32_t buf[64 * 2];
-    float phase = 0.0f;
-
-    uint32_t pos = 0;
-    while (pos < frames) {
-        const uint32_t chunk = (frames - pos) > 64 ? 64 : (frames - pos);
-        for (uint32_t i = 0; i < chunk; ++i) {
-            const uint32_t idx = pos + i;
-            float env = 1.0f;
-            if (idx < fadeFrames) {
-                env = static_cast<float>(idx) / static_cast<float>(fadeFrames);
-            } else if (frames - idx <= fadeFrames) {
-                env = static_cast<float>(frames - idx) / static_cast<float>(fadeFrames);
-            }
-            const int32_t sample16 = static_cast<int32_t>(sinf(phase) * env * 22000.0f);
-            const int32_t s = static_cast<int32_t>(static_cast<uint32_t>(sample16) << 16);
-            buf[i * 2] = s;
-            buf[i * 2 + 1] = s;
-            phase += phaseStep;
-            if (phase >= kTwoPi) phase -= kTwoPi;
-        }
-        size_t written = 0;
-        i2s_write(kPort, buf, chunk * 2 * sizeof(int32_t), &written, pdMS_TO_TICKS(10));
-        const uint32_t framesWritten = static_cast<uint32_t>(written / (2 * sizeof(int32_t)));
-        if (framesWritten == 0) break;
-        pos += framesWritten;
-    }
-
-    const uint32_t actualMs = (frames * 1000u) / kSampleRate;
-    needsSilence_ = true;
-    toneEndMs_ = millis() + actualMs + 10u;
+bool Audio::playTone(uint16_t freqHz, uint16_t durationMs, uint8_t volumePct) {
+    if (!active_ || !queue_.push(freqHz, durationMs, volumePct)) return false;
+    volumePct_ = volumePct;
+    return true;
 }
 
 void Audio::tick(uint32_t nowMs) {
-    if (!active_ || !needsSilence_) return;
-    if (static_cast<int32_t>(nowMs - toneEndMs_) >= 0) {
-        writeSilence(128);
-        needsSilence_ = false;
+    if (!active_ || !queue_.size()) return;
+    auto volume = [this](uint8_t pct) { return applyVolume(pct); };
+    auto write = [](const int32_t* stereo, size_t frames) -> size_t {
+        constexpr size_t frameBytes = 2 * sizeof(int32_t);
+        size_t written = 0;
+        // A busy DMA ring is normal. Continue at the exact sample next tick.
+        const auto err = i2s_write(kPort, stereo, frames * frameBytes, &written, 0);
+        if ((err != ESP_OK && err != ESP_ERR_TIMEOUT) || written % frameBytes) return frames + 1;
+        return written / frameBytes;
+    };
+    if (!queue_.pump(nowMs, volume, write)) {
+        KRAX_LOGW("AUD", "Output stalled");
+        end();
     }
 }
 

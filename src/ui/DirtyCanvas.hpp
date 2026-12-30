@@ -3,21 +3,13 @@
 #include "BoardConfig.hpp"
 #include "Layout.hpp"
 #include "SmoothFonts.hpp"
+#include "UiTypes.hpp"
 #include "hal/Display.hpp"
 #include <LovyanGFX.hpp>
 #include <cstdint>
 #include <type_traits>
 
 namespace krax::ui {
-
-enum class FontRole : uint8_t {
-    Micro   = 0, // NotoSans 9px AA (labels, hints, badges)
-    Body    = 1, // NotoSans 11px AA (menu rows, card copy)
-    Title   = 2, // NotoSans-Bold 11px AA (status bar, tiles, focused rows)
-    Mono    = 3, // Liberation Mono 10px AA (dBm, MAC, hex, mV)
-    Hero    = 4, // Rubik-Bold 22px AA (battery %, RSSI, key glyph)
-    Heading = 5, // Rubik-Bold 15px AA (section titles, deck headers)
-};
 
 // Coordinate-translating painter scoped to one horizontal strip [bandY, bandY + bandH).
 // Renders 4-bit anti-aliased SmoothFonts directly into s_stripBuf (zero SPI readback, zero heap).

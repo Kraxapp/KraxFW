@@ -1,4 +1,6 @@
 #include "core/HomeModel.hpp"
+#include "core/LoopMeter.hpp"
+#include "hal/ToneQueue.hpp"
 #include "core/SettingsCodec.hpp"
 #include "ui/InputAction.hpp"
 #include "core/Keypad.hpp"
@@ -292,6 +294,10 @@ static void usbTests() {
     rx.reset();
     assert(feed(R"({"data":"YWJj"})" "\n") == Event::Complete);
     assert(!readChunk(rx.line(), 0, n) && n == 3 && !memcmp(rx.line(), "abc", 3));
+    memset(rx.borrowChunkBuffer(), 0xaa, kMaxChunkBytes);
+    rx.reset();
+    for (size_t i = 0; i < kMaxChunkBytes; ++i) assert(!rx.line()[i]);
+    assert(feed("{}\n") == Event::Complete && !strcmp(rx.line(), "{}"));
     char slug[41];
     assert(addonSlug("/addons/safe_1.kbc", slug) && !strcmp(slug, "safe_1"));
     assert(!addonSlug("safe.kbc.tmp", slug));
@@ -434,6 +440,80 @@ static void verifyPreset(unsigned index) {
     assert(!valid(data));
 }
 
+static void loopMeterTests() {
+    LoopMeter meter;
+    LoadStats result;
+    uint32_t now = UINT32_MAX - 10000u;
+    meter.record(now, now, result);
+    auto tick = [&](uint32_t work) {
+        const uint32_t start = now + 5000u;
+        now = start + work;
+        meter.record(start, now, result);
+    };
+    // 5 ms idle, 0 ms work, 5 ms idle, 40 ms work. Clamping the long
+    // tick's work against the previous 5 ms would report 10% instead of 80%.
+    for (unsigned i = 0; i < 5; ++i) { tick(0); tick(40000); }
+    assert(result.cpuPct == 80 && result.loopBusyUs == 20000 && result.loopPeriodUs == 25000);
+    for (unsigned i = 0; i < 20; ++i) {
+        meter.record(now, now + 250000u, result);
+        now += 250000u;
+    }
+    assert(result.cpuPct == 100);
+    for (unsigned i = 0; i < 1000; ++i) tick(0);
+    assert(result.cpuPct == 0);
+}
+
+static std::vector<int32_t> renderTone(bool partial) {
+    ToneQueue queue;
+    assert(queue.push(433, 500, 60));
+    assert(queue.push(860, 10, 0));
+    std::vector<int32_t> pcm;
+    std::vector<uint8_t> volume;
+    uint32_t calls = 0;
+    auto setVolume = [&](uint8_t v) { volume.push_back(v); return true; };
+    auto write = [&](const int32_t* stereo, size_t frames) {
+        assert(frames && frames <= ToneQueue::kChunk);
+        ++calls;
+        if (partial && calls % 9 == 0) return size_t{0};
+        const size_t n = partial && calls % 5 == 0 ? (frames + 1) / 2 : frames;
+        for (size_t i = 0; i < n; ++i) {
+            assert(stereo[2 * i] == stereo[2 * i + 1]);
+            assert(!(stereo[2 * i] & 0xFFFF));
+            pcm.push_back(stereo[2 * i]);
+        }
+        return n;
+    };
+    for (uint32_t t = 0; t < 900 && queue.size(); ++t) {
+        const size_t pos = pcm.size();
+        assert(queue.pump(UINT32_MAX - 100u + t, setVolume, write));
+        assert(pcm.size() - pos <= ToneQueue::kDmaPage * ToneQueue::kPages);
+    }
+    assert(queue.size() == 0 && volume == std::vector<uint8_t>({60, 0}));
+    // 8000 frames (500 ms) and 160 frames (10 ms), each rounded up to 128.
+    assert(pcm.size() == 8064 + 256);
+    assert(!pcm[0] && pcm[1] && pcm[7801]);
+    for (size_t i = 7999; i < pcm.size(); ++i) assert(!pcm[i]);
+    return pcm;
+}
+
+static void toneTests() {
+    assert(renderTone(false) == renderTone(true));
+    ToneQueue queue;
+    assert(!queue.push(10, 40, 100) && !queue.push(200, 501, 20) && !queue.push(200, 0, 20));
+    for (unsigned i = 0; i < 4; ++i) assert(queue.push(500, 30, 55));
+    assert(!queue.push(500, 30, 55));
+    auto volume = [](uint8_t v) { return v == 55; };
+    auto busy = [](const int32_t*, size_t) -> size_t { return 0; };
+    assert(queue.pump(100, volume, busy));
+    assert(queue.pump(349, volume, busy));
+    assert(!queue.pump(350, volume, busy));
+    queue.clear();
+    assert(!queue.size() && queue.push(800, 42, 75));
+    assert(!queue.pump(500, volume, busy)); // volume write failed
+    queue.setVolume(55);
+    assert(!queue.pump(500, volume, [](const int32_t*, size_t n) { return n + 1; }));
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
@@ -445,6 +525,8 @@ int main(int argc, char** argv) {
     storeTests();
     utf8Tests();
     usbTests();
+    toneTests();
+    loopMeterTests();
     kbcTests();
     installTests();
     addonFooterTests();
