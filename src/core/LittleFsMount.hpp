@@ -8,32 +8,40 @@ extern "C" {
 
 namespace krax {
 
-/// Mounts the on-flash LittleFS partition using the exact partition label declared
-/// in partitions_8MB.csv ("littlefs"), with fallbacks for stock tables ("spiffs"
-/// or any DATA/SPIFFS partition). Arduino-ESP32 defaults partitionLabel to "spiffs",
-/// which fails with ESP_ERR_NOT_FOUND when the partition table names it "littlefs".
-inline bool ensureLittleFsMounted(bool formatOnFail = true) {
-    static const char* s_activeLabel = nullptr;
-    if (s_activeLabel && esp_littlefs_mounted(s_activeLabel)) {
-        return true;
-    }
+inline constexpr char kLittleFsRoot[] = "/littlefs";
 
-    const char* label = nullptr;
-    if (esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "littlefs")) {
-        label = "littlefs";
-    } else if (esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "spiffs")) {
-        label = "spiffs";
-    } else {
-        const esp_partition_t* anySpiffs = esp_partition_find_first(
-            ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, nullptr);
-        label = (anySpiffs && anySpiffs->label[0] != '\0') ? anySpiffs->label : "spiffs";
+// A failed mount is NOT evidence that the volume is empty. Only initialize
+// a completely erased KraxFW partition. Leave unknown or damaged media alone.
+inline bool littleFsPartitionErased(const esp_partition_t* partition) {
+    if (!partition || !partition->size) return false;
+    uint8_t bytes[256];
+    for (size_t pos = 0; pos < partition->size; pos += sizeof(bytes)) {
+        const size_t left = partition->size - pos;
+        const size_t n = left < sizeof(bytes) ? left : sizeof(bytes);
+        if (esp_partition_read(partition, pos, bytes, n) != ESP_OK) return false;
+        for (size_t i = 0; i < n; ++i) {
+            if (bytes[i] != 0xff) return false;
+        }
+        if ((pos & 0xFFFFu) == 0) delay(1);
     }
+    return true;
+}
 
-    if (LittleFS.begin(formatOnFail, "/littlefs", 10, label)) {
-        s_activeLabel = label;
-        return true;
-    }
-    return false;
+inline bool ensureLittleFsMounted(bool initializeIfBlank = true) {
+    static const esp_partition_t* volume = nullptr;
+    if (volume && esp_littlefs_mounted(volume->label)) return true;
+
+    const auto find = [](const char* label) {
+        return esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, label);
+    };
+    volume = find("littlefs");
+    const bool native = volume != nullptr;
+    if (!volume) volume = find("spiffs");
+    if (!volume) volume = find(nullptr);
+    if (!volume || !volume->label[0]) return false;
+    if (LittleFS.begin(false, kLittleFsRoot, 10, volume->label)) return true;
+    if (!native || !initializeIfBlank || !littleFsPartitionErased(volume)) return false;
+    return LittleFS.format() && LittleFS.begin(false, kLittleFsRoot, 10, volume->label);
 }
 
 } // namespace krax

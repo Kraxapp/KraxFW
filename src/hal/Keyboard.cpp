@@ -119,36 +119,26 @@ void IRAM_ATTR Keyboard::isrHandler(void* arg) {
 }
 
 bool Keyboard::configureTca() {
-    if (!bus_ || !bus_->probe(I2cAddr::kTca8418)) {
-        KRAX_LOGE("KB", "TCA8418 not found at 0x%02X", I2cAddr::kTca8418);
-        return false;
+    if (!bus_ || !bus_->probe(I2cAddr::kTca8418)) return false;
+    // Unused GPIOs are inputs. Enable debounce and the board's 7 x 8 matrix.
+    static constexpr struct { uint8_t reg; uint8_t value; } setup[] = {
+        {tca::kRegGpioDir1, 0}, {tca::kRegGpioDir2, 0}, {tca::kRegGpioDir3, 0},
+        {tca::kRegKpGpio1, 0x7F}, {tca::kRegKpGpio2, 0xFF}, {tca::kRegKpGpio3, 0},
+        {tca::kRegDebounceDis1, 0}, {tca::kRegDebounceDis2, 0}, {tca::kRegDebounceDis3, 0},
+    };
+    for (const auto& reg : setup) {
+        if (bus_->writeReg8(I2cAddr::kTca8418, reg.reg, reg.value) != Error::None) return false;
     }
-
-    Error err = Error::None;
-    // Set unused GPIO direction to input
-    err = bus_->writeReg8(I2cAddr::kTca8418, tca::kRegGpioDir1, 0x00);
-    if (err != Error::None) return false;
-    bus_->writeReg8(I2cAddr::kTca8418, tca::kRegGpioDir2, 0x00);
-    bus_->writeReg8(I2cAddr::kTca8418, tca::kRegGpioDir3, 0x00);
-
-    // Cardputer-Adv scans 7 rows x 8 cols on the TCA8418
-    bus_->writeReg8(I2cAddr::kTca8418, tca::kRegKpGpio1, 0x7F);
-    bus_->writeReg8(I2cAddr::kTca8418, tca::kRegKpGpio2, 0xFF);
-    bus_->writeReg8(I2cAddr::kTca8418, tca::kRegKpGpio3, 0x00);
-
-    // Enable hardware debounce across all rows/cols (0 = enabled in TCA8418 DEBOUNCE_DIS*)
-    bus_->writeReg8(I2cAddr::kTca8418, tca::kRegDebounceDis1, 0x00);
-    bus_->writeReg8(I2cAddr::kTca8418, tca::kRegDebounceDis2, 0x00);
-    bus_->writeReg8(I2cAddr::kTca8418, tca::kRegDebounceDis3, 0x00);
 
     // Drain stale FIFO events (at most 16 reads to prevent spin on bus fault)
     for (uint8_t i = 0; i < 16; ++i) {
         const auto ev = bus_->readReg8(I2cAddr::kTca8418, tca::kRegKeyEventA);
-        if (!ev.ok() || ev.value == 0) break;
+        if (!ev.ok()) return false;
+        if (!ev.value) break;
     }
 
     // Clear all pending interrupts, then enable key event IRQ only
-    bus_->writeReg8(I2cAddr::kTca8418, tca::kRegIntStat, 0xFF);
+    if (bus_->writeReg8(I2cAddr::kTca8418, tca::kRegIntStat, 0xFF) != Error::None) return false;
     return bus_->writeReg8(I2cAddr::kTca8418, tca::kRegCfg, tca::kCfgKeIen) == Error::None;
 }
 
@@ -159,90 +149,86 @@ bool Keyboard::begin(I2cBus& bus) {
     g0LastSample_ = g0StablePressed_;
     g0ChangeMs_ = millis();
 
-    ready_ = configureTca();
-    if (!ready_) {
-        return false;
-    }
-
     pinMode(BoardPins::kKbInt, INPUT_PULLUP);
     attachInterruptArg(digitalPinToInterrupt(BoardPins::kKbInt), isrHandler, this, FALLING);
-    KRAX_LOGI("KB", "TCA8418 ready (IRQ G%d)", BoardPins::kKbInt);
-    return true;
+    ready_ = configureTca();
+    if (!ready_) {
+        retry_.fail(millis(), true);
+        KRAX_LOGW("KB", "Keyboard unavailable, retrying");
+    }
+    return ready_;
+}
+
+void Keyboard::resetMatrix() {
+    memset(held_, 0, sizeof(held_));
+    heldCount_ = 0;
+    repeatActive_ = false;
+    updateModifiers();
+}
+
+void Keyboard::busFault(uint32_t nowMs) {
+    ++busErrorCount_;
+    repeatActive_ = false;
+    irqFlag_ = true;
+    retry_.fail(nowMs);
+    if (retry_.needsInit()) {
+        resetMatrix();
+        ready_ = false;
+    }
 }
 
 void Keyboard::poll(uint32_t nowMs) {
     pollBtnG0(nowMs);
-
-    if (!ready_ || !bus_) {
-        return;
-    }
-
-    if (static_cast<int32_t>(nowMs - backoffUntilMs_) < 0) {
-        return;
+    if (!bus_ || retry_.waiting(nowMs)) return;
+    if (!ready_) {
+        ready_ = configureTca();
+        if (!ready_) {
+            ++busErrorCount_;
+            retry_.fail(nowMs, true);
+            return;
+        }
+        retry_.reset();
+        KRAX_LOGI("KB", "Keyboard recovered");
     }
 
     if (irqFlag_ || digitalRead(BoardPins::kKbInt) == LOW) {
+        irqFlag_ = false;
         const auto statRes = bus_->readReg8(I2cAddr::kTca8418, tca::kRegIntStat);
-        if (!statRes.ok()) {
-            ++busErrorCount_;
-            backoffUntilMs_ = nowMs + 100u; // Prevent I2C storm on stuck INT / glitch
-            return;
-        }
+        if (!statRes.ok()) return busFault(nowMs);
         if (statRes.value & tca::kIntOverflow) {
             ++overflowCount_;
-            bus_->writeReg8(I2cAddr::kTca8418, tca::kRegIntStat, tca::kIntOverflow);
-            // A dropped release event would otherwise stick keys/modifiers forever.
-            memset(held_, 0, sizeof(held_));
-            heldCount_ = 0;
-            mods_ = 0;
-            repeatActive_ = false;
+            resetMatrix();
+            if (bus_->writeReg8(I2cAddr::kTca8418, tca::kRegIntStat, tca::kIntOverflow) != Error::None) {
+                return busFault(nowMs);
+            }
         }
 
         // Drain the entire 10-byte hardware FIFO (capped at 12 reads)
         for (uint8_t i = 0; i < 12; ++i) {
             const auto ev = bus_->readReg8(I2cAddr::kTca8418, tca::kRegKeyEventA);
-            if (!ev.ok()) {
-                ++busErrorCount_;
-                backoffUntilMs_ = nowMs + 100u;
-                return;
-            }
+            if (!ev.ok()) return busFault(nowMs);
             if (ev.value == 0) {
                 break;
             }
             processFifoByte(ev.value, nowMs);
         }
 
-        // Clear key-event interrupt; if INT remains low, re-read next tick
-        bus_->writeReg8(I2cAddr::kTca8418, tca::kRegIntStat, tca::kIntKeyEvent);
-        const auto verify = bus_->readReg8(I2cAddr::kTca8418, tca::kRegIntStat);
-        if (!verify.ok()) {
-            ++busErrorCount_;
-            backoffUntilMs_ = nowMs + 100u;
-        } else if ((verify.value & tca::kIntKeyEvent) == 0) {
-            irqFlag_ = false;
+        // Preserve IRQ edges that arrived during the drain.
+        if (bus_->writeReg8(I2cAddr::kTca8418, tca::kRegIntStat, tca::kIntKeyEvent) != Error::None) {
+            return busFault(nowMs);
         }
+        const auto verify = bus_->readReg8(I2cAddr::kTca8418, tca::kRegIntStat);
+        if (!verify.ok()) return busFault(nowMs);
+        if (verify.value & tca::kIntKeyEvent) irqFlag_ = true;
+        retry_.reset();
     }
-
-    pollRepeat(nowMs);
+    if (!queue_.full()) pollRepeat(nowMs);
 }
 
 void Keyboard::processFifoByte(uint8_t raw, uint32_t nowMs) {
-    const uint8_t code = raw & 0x7Fu;
-    if (code == 0 || code > 80) {
-        return;
-    }
+    uint8_t row, col;
+    if (!keypad::position(raw, row, col)) return;
     const bool pressed = (raw & 0x80u) != 0;
-    const uint8_t idx = code - 1u;
-    const uint8_t rawRow = idx / 10u;
-    const uint8_t rawCol = idx % 10u;
-
-    // Exact Cardputer-Adv coordinate remap matching m5stack/M5Cardputer
-    const uint8_t col = static_cast<uint8_t>(rawRow * 2u + (rawCol > 3u ? 1u : 0u));
-    const uint8_t row = static_cast<uint8_t>((rawCol + 4u) % 4u);
-    if (row >= kRows || col >= kCols) {
-        return;
-    }
-
     handleMatrixEdge(row, col, pressed, raw, nowMs);
 }
 
@@ -274,7 +260,7 @@ void Keyboard::handleMatrixEdge(uint8_t row, uint8_t col, bool pressed, uint8_t 
         ev.row = row;
         ev.col = col;
         ev.rawByte = rawByte;
-        queue_.push(ev);
+        queue_.pushOverwrite(ev);
         return;
     }
 
@@ -334,7 +320,7 @@ void Keyboard::emitTranslated(uint8_t row, uint8_t col, KeyEventType type, uint8
                 }
                 break;
         }
-        queue_.push(ev);
+        queue_.pushOverwrite(ev);
         return;
     }
 
@@ -359,7 +345,7 @@ void Keyboard::emitTranslated(uint8_t row, uint8_t col, KeyEventType type, uint8
             break;
         }
     }
-    queue_.push(ev);
+    queue_.pushOverwrite(ev);
 }
 
 void Keyboard::pollRepeat(uint32_t nowMs) {
@@ -389,7 +375,7 @@ void Keyboard::pollBtnG0(uint32_t nowMs) {
         ev.row = 0xFF;
         ev.col = 0xFF;
         ev.rawByte = 0xFE;
-        queue_.push(ev);
+        queue_.pushOverwrite(ev);
     }
 }
 

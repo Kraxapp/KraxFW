@@ -1,6 +1,9 @@
 #include "AddonsModule.hpp"
 #include "core/LittleFsMount.hpp"
 #include "core/JsonMini.hpp"
+#include "core/Utf8.hpp"
+#include "vm/KbcFile.hpp"
+#include "vm/AddonPaths.hpp"
 #include "hal/BoardPins.hpp"
 #include "services/ServiceHub.hpp"
 #include "ui/Layout.hpp"
@@ -26,7 +29,13 @@ void AddonsModule::handleDebug(const char* line) {
     size_t session = 0, slot = 0;
     char command[20]{};
     json_mini::extractUInt(line, "session", session);
-    json_mini::extractString(line, "cmd", command, sizeof(command));
+    if (!json_mini::extractString(line, "cmd", command, sizeof(command)) ||
+        (strcmp(command, "status") && strcmp(command, "local") && strcmp(command, "global") &&
+         strcmp(command, "pause") && strcmp(command, "stop") && strcmp(command, "step") &&
+         strcmp(command, "continue"))) {
+        Serial.println(R"({"v":1,"op":"debug","ok":false,"error":"invalid_debug_command"})");
+        return;
+    }
     if (!session || !s_activeVm_ || s_activeVm_->debug.session != session) {
         Serial.println("{\"v\":1,\"ok\":false,\"error\":\"debug_inactive\"}");
         return;
@@ -116,10 +125,6 @@ void formatPermSummary(uint16_t mask, char* out, size_t maxLen) {
     }
 }
 
-void buildAddonPath(char* out, size_t outSize, const char* slug) {
-    snprintf(out, outSize, "/addons/%.40s.kbc", slug ? slug : "");
-}
-
 bool isG0Action(const ui::InputAction& action) {
     return action.raw != nullptr && action.raw->rawByte == 0xFEu;
 }
@@ -133,6 +138,10 @@ bool isBackReleaseAction(const ui::InputAction& action) {
 
 } // namespace
 
+bool AddonsModule::isRunning(const char* slug) {
+    return s_activeVm_ && !strcmp(s_activeVm_->slug(), slug);
+}
+
 void AddonsModule::requestAutoLaunch(const char* slug) {
     if (!slug || !slug[0]) {
         s_autoSlug[0] = '\0';
@@ -145,6 +154,7 @@ void AddonsModule::onMount(ui::UiHost& host) {
     view_ = View::List;
     backHeld_ = false;
     confirmingSnap_ = false;
+    launchedFromUsb_ = s_autoSlug[0] != 0;
     scanLittleFs(host);
     tryAutoLaunch(host);
 }
@@ -159,49 +169,42 @@ void AddonsModule::tryAutoLaunch(ui::UiHost& host) {
     snprintf(target, sizeof(target), "%s", s_autoSlug);
     s_autoSlug[0] = '\0';
 
-    if (view_ == View::Running) {
-        stopVm(host, false);
-    }
-    scanLittleFs(host);
+    if (view_ == View::Running) stopVm(host, false);
+    if (s_filesChanged_) scanLittleFs(host);
     for (size_t i = 0; i < count_; ++i) {
-        if (strcmp(files_[i].slug, target) == 0) {
+        if (!strcmp(files_[i].slug, target)) {
             list_.configure(static_cast<uint16_t>(count_), host.profile().visibleRows, static_cast<uint16_t>(i));
-            launchVm(host, target);
-            s_pendingSession_ = 0;
-            return;
+            break;
         }
     }
+    // A USB launch can target an item outside the currently cached page.
+    launchVm(host, target);
     s_pendingSession_ = 0;
-    host.toast("KBC add-on not found", ToastTone::Err);
+    s_pendingBreakpoint_ = vm::kKbcInvalidFunc;
 }
 
 void AddonsModule::scanLittleFs(ui::UiHost& host) {
-    count_ = 0;
-    fsReady_ = ensureLittleFsMounted(true);
-    if (fsReady_ && LittleFS.exists("/addons")) {
+    s_filesChanged_ = false;
+    confirmingSnap_ = false;
+    host.clearConfirm();
+    fsReady_ = ensureLittleFsMounted();
+    // Bound the file index to one page regardless of the volume size.
+    do {
+        count_ = total_ = 0;
+        if (!fsReady_ || !LittleFS.exists("/addons")) break;
         File dir = LittleFS.open("/addons");
-        if (dir && dir.isDirectory()) {
-            File f = dir.openNextFile();
-            while (f && count_ < kMaxFiles) {
-                if (!f.isDirectory()) {
-                    const char* rawName = f.name();
-                    const char* base = rawName ? strrchr(rawName, '/') : nullptr;
-                    const char* name = base ? base + 1 : (rawName ? rawName : "");
-                    const size_t nlen = strlen(name);
-                    if (nlen > 4 && strcmp(name + nlen - 4, ".kbc") == 0) {
-                        const size_t slugLen = (nlen - 4 < 40) ? (nlen - 4) : 40;
-                        memcpy(files_[count_].slug, name, slugLen);
-                        files_[count_].slug[slugLen] = '\0';
-                        files_[count_].sizeBytes = static_cast<uint32_t>(f.size());
-                        ++count_;
-                    }
-                }
-                f.close();
-                f = dir.openNextFile();
-            }
-            dir.close();
+        if (!dir || !dir.isDirectory()) { fsReady_ = false; break; }
+        for (File file = dir.openNextFile(); file; file = dir.openNextFile()) {
+            char slug[41];
+            if (file.isDirectory() || !vm::addonSlug(file.name(), slug)) continue;
+            if (total_++ < pageStart_ || count_ == kMaxFiles) continue;
+            auto& item = files_[count_++];
+            strcpy(item.slug, slug);
+            item.sizeBytes = static_cast<uint32_t>(file.size());
         }
-    }
+        if (count_ || !pageStart_) break;
+        pageStart_ = total_ ? ((total_ - 1) / kMaxFiles) * kMaxFiles : 0;
+    } while (total_ > 0);
 
     // Sort alphabetically by slug.
     for (size_t i = 1; i < count_; ++i) {
@@ -228,22 +231,17 @@ void AddonsModule::loadKbcMeta(const char* slug) {
 
     if (!fsReady_ || !slug || !slug[0]) return;
     char path[64]{};
-    buildAddonPath(path, sizeof(path), slug);
-    File f = LittleFS.open(path, FILE_READ);
-    if (!f) return;
-
-    vm::KbcHeader hdr{};
-    const size_t fsize = f.size();
-    if (fsize < sizeof(vm::KbcHeader) || f.read(reinterpret_cast<uint8_t*>(&hdr), sizeof(hdr)) != sizeof(hdr)) {
-        f.close();
+    vm::addonPath(path, slug);
+    vm::KbcFile image;
+    vm::KbcLayout layout;
+    const char* error = image.read(path);
+    if (!error) error = vm::validateKbc(image.bytes.get(), image.size, layout);
+    if (error) {
+        utf8::copy(kbcStats_, sizeof(kbcStats_), error);
         return;
     }
-    if (memcmp(hdr.magic, vm::kKbcMagic, 4) != 0 || hdr.version != vm::kKbcVersion ||
-        hdr.funcCount == 0 || hdr.funcCount > vm::kKbcMaxFuncs || hdr.globalCount > vm::kKbcMaxGlobals) {
-        f.close();
-        return;
-    }
-
+    vm::KbcHeader hdr;
+    memcpy(&hdr, image.bytes.get(), sizeof(hdr));
     kbcValid_ = true;
     kbcRawKeys_ = (hdr.flags & vm::KbcFlag::WantsRawKeys) != 0;
     formatPermSummary(hdr.permMask, kbcPerms_, sizeof(kbcPerms_));
@@ -252,35 +250,10 @@ void AddonsModule::loadKbcMeta(const char* slug) {
              static_cast<unsigned>(hdr.globalCount),
              static_cast<unsigned long>(hdr.codeBytes));
 
-    // Read str[0] (title) and str[1] (description) directly from file without loading full binary.
-    if (hdr.strCount > 0 && hdr.strPoolBytes > 0 && fsize >= sizeof(hdr) + hdr.strCount * 2u) {
-        uint16_t offs[2]{0xFFFFu, 0xFFFFu};
-        const size_t wantOffs = hdr.strCount >= 2 ? 2 : 1;
-        f.read(reinterpret_cast<uint8_t*>(offs), wantOffs * sizeof(uint16_t));
-        const size_t poolBase = sizeof(vm::KbcHeader) +
-                                static_cast<size_t>(hdr.strCount) * sizeof(uint16_t) +
-                                static_cast<size_t>(hdr.funcCount) * sizeof(vm::KbcFuncDesc);
-        auto readPoolStr = [&](uint16_t off, char* dst, size_t maxLen) {
-            if (off >= hdr.strPoolBytes || poolBase + off >= fsize) return;
-            if (!f.seek(poolBase + off)) return;
-            size_t pos = 0;
-            while (f.available() && pos + 1 < maxLen) {
-                const int c = f.read();
-                if (c <= 0) break;
-                dst[pos++] = static_cast<char>(c);
-            }
-            dst[pos] = '\0';
-        };
-        if (offs[0] < hdr.strPoolBytes) {
-            char tmp[40]{};
-            readPoolStr(offs[0], tmp, sizeof(tmp));
-            if (tmp[0]) snprintf(kbcTitle_, sizeof(kbcTitle_), "%s", tmp);
-        }
-        if (wantOffs >= 2 && offs[1] < hdr.strPoolBytes) {
-            readPoolStr(offs[1], kbcDesc_, sizeof(kbcDesc_));
-        }
-    }
-    f.close();
+    const auto* pool = reinterpret_cast<const char*>(image.bytes.get() + layout.strings);
+    const auto* offsets = image.bytes.get() + sizeof(hdr);
+    if (hdr.strCount && *pool) utf8::copy(kbcTitle_, sizeof(kbcTitle_), pool);
+    if (hdr.strCount > 1) utf8::copy(kbcDesc_, sizeof(kbcDesc_), pool + vm::kbcWord(offsets + 2));
 }
 
 void AddonsModule::inspectSelected() {
@@ -293,12 +266,14 @@ void AddonsModule::deleteSelected(ui::UiHost& host) {
     if (count_ == 0 || list_.selected() >= count_ || !fsReady_) return;
     const auto& item = files_[list_.selected()];
     char path[64]{};
-    buildAddonPath(path, sizeof(path), item.slug);
+    vm::addonPath(path, item.slug);
     if (LittleFS.remove(path)) {
-        char kvPath[64]{};
-        snprintf(kvPath, sizeof(kvPath), "/addons/%.40s.kv", item.slug);
-        if (LittleFS.exists(kvPath)) LittleFS.remove(kvPath);
-        host.toast("Removed", ToastTone::Ok);
+        bool ok = true;
+        for (const char* ext : {"kv", "kv.tmp"}) {
+            vm::addonPath(path, item.slug, ext);
+            if (LittleFS.exists(path) && !LittleFS.remove(path)) ok = false;
+        }
+        host.toast(ok ? "Removed" : "App removed - data remains", ok ? ToastTone::Ok : ToastTone::Warn);
     } else {
         host.toast("Delete failed", ToastTone::Err);
     }
@@ -317,7 +292,7 @@ bool AddonsModule::launchVm(ui::UiHost& host, const char* slug) {
         return false;
     }
     char path[64]{};
-    buildAddonPath(path, sizeof(path), slug);
+    vm::addonPath(path, slug);
     if (!vm_->loadFromFile(path, slug)) {
         host.toast(vm_->errorMsg()[0] ? vm_->errorMsg() : "Bad KBC", ToastTone::Err);
         delete vm_;
@@ -336,7 +311,10 @@ bool AddonsModule::launchVm(ui::UiHost& host, const char* slug) {
     vm_->debug.lastPoll = millis();
     vm_->debug.breakpoint = s_pendingBreakpoint_;
     s_pendingSession_ = 0;
+    s_pendingBreakpoint_ = vm::kKbcInvalidFunc;
     vm_->mount(host, slug);
+    pausedSnap_ = vm_->debug.paused;
+    lastLoadChipMs_ = host.nowMs();
     if (vm_->stopRequested()) {
         stopVm(host, false);
         return true;
@@ -369,6 +347,10 @@ void AddonsModule::onTick(ui::UiHost& host, uint32_t nowMs) {
         return;
     }
 
+    if (s_filesChanged_ && view_ != View::Running) {
+        view_ = View::List;
+        scanLittleFs(host);
+    }
     const bool confNow = host.isConfirming(kConfirmDeleteId);
     if (confNow != confirmingSnap_) {
         confirmingSnap_ = confNow;
@@ -391,21 +373,27 @@ void AddonsModule::onTick(ui::UiHost& host, uint32_t nowMs) {
         }
     }
 
-    if (vm_->debug.session && static_cast<uint32_t>(millis() - vm_->debug.lastPoll) > 10000u) {
+    if (vm_->stopRequested()) {
+        const bool returnToCaller = launchedFromUsb_ && vm_->debug.session;
+        stopVm(host, false);
+        if (returnToCaller) host.pop();
+        return;
+    }
+    if (vm_->debug.session && static_cast<uint32_t>(nowMs - vm_->debug.lastPoll) > 10000u) {
         if (vm_->debug.paused) { stopVm(host, true); return; }
         vm_->debug.session = 0;
         vm_->debug.step = false;
     }
-    if (vm_->keepAwake()) {
-        auto& disp = host.services().hal.display;
-        if (disp.isDimmed()) disp.setDimmed(false);
-        if (disp.isSleeping()) disp.wakeup();
-    }
     host.services().hal.audio.tick(nowMs);
+    if (vm_->hasError() || (vm_->debug.paused && !vm_->debug.resume)) return;
 
     if ((nowMs - lastVmTickMs_) >= kVmTickMs) {
         lastVmTickMs_ = nowMs;
         vm_->tick(host, nowMs);
+        if (pausedSnap_ != vm_->debug.paused) {
+            pausedSnap_ = vm_->debug.paused;
+            host.invalidate(Dirty::All);
+        }
         if (vm_->stopRequested()) {
             stopVm(host, false);
             return;
@@ -436,6 +424,15 @@ ui::ScreenResult AddonsModule::onAction(ui::UiHost& host, const ui::InputAction&
             stopVm(host, true);
             return ui::ScreenResult::Stay;
         }
+        if (vm_->hasError()) {
+            if (action.isBack()) stopVm(host, false);
+            else if (action.isSelect() && action.isPress()) {
+                char slug[41];
+                strcpy(slug, vm_->slug());
+                launchVm(host, slug);
+            }
+            return ui::ScreenResult::Stay;
+        }
         if (action.kind == ui::ActionKind::Back) {
             if (isBackReleaseAction(action)) {
                 backHeld_ = false;
@@ -444,10 +441,6 @@ ui::ScreenResult AddonsModule::onAction(ui::UiHost& host, const ui::InputAction&
             if (action.isPress()) {
                 backHeld_ = true;
                 backPressMs_ = host.nowMs();
-                if (vm_->hasError()) {
-                    stopVm(host, false);
-                    return ui::ScreenResult::Stay;
-                }
             } else if (backHeld_ && (host.nowMs() - backPressMs_) > kBackHoldExitMs) {
                 stopVm(host, true);
                 return ui::ScreenResult::Stay;
@@ -470,6 +463,10 @@ ui::ScreenResult AddonsModule::onAction(ui::UiHost& host, const ui::InputAction&
                 host.invalidate(Dirty::All);
                 return ui::ScreenResult::Stay;
             }
+            if (pausedSnap_ != vm_->debug.paused) {
+                pausedSnap_ = vm_->debug.paused;
+                host.invalidate(Dirty::All);
+            }
             if (vm_->consumeDirty()) {
                 host.invalidate(Dirty::Content);
             }
@@ -477,95 +474,65 @@ ui::ScreenResult AddonsModule::onAction(ui::UiHost& host, const ui::InputAction&
         return ui::ScreenResult::Stay;
     }
 
-    if (view_ == View::Inspect) {
-        if (action.isBack()) {
-            if (host.isConfirming(kConfirmDeleteId)) {
-                host.clearConfirm();
-                confirmingSnap_ = false;
-                host.invalidate(Dirty::Content | Dirty::Footer);
-                return ui::ScreenResult::Stay;
-            }
-            view_ = View::List;
-            host.invalidate(Dirty::All);
-            return ui::ScreenResult::Stay;
-        }
-        if (count_ == 0 || list_.selected() >= count_) {
-            view_ = View::List;
-            host.invalidate(Dirty::All);
-            return ui::ScreenResult::Stay;
-        }
-        const auto& item = files_[list_.selected()];
-        const bool isDelKey = action.isPress() &&
-            (action.kind == ui::ActionKind::Delete || action.ch == 'x' || action.ch == 'X');
-        if (isDelKey) {
-            if (!host.isConfirming(kConfirmDeleteId)) {
-                host.requestConfirm(kConfirmDeleteId, 2500u);
-                confirmingSnap_ = true;
-                host.invalidate(Dirty::Content | Dirty::Footer);
-            } else {
-                host.clearConfirm();
-                deleteSelected(host);
-            }
-            return ui::ScreenResult::Stay;
-        }
-        if (action.isSelect() && action.isPress()) {
-            if (host.isConfirming(kConfirmDeleteId)) {
-                host.clearConfirm();
-                deleteSelected(host);
-            } else {
-                launchVm(host, item.slug);
-            }
-            return ui::ScreenResult::Stay;
-        }
+    if (s_filesChanged_) {
+        // The confirmation belongs to the old file index. Do not apply a
+        // pending keystroke to a different file installed over USB.
+        view_ = View::List;
+        scanLittleFs(host);
         return ui::ScreenResult::Stay;
     }
-
-    // View::List
-    if (action.isBack()) {
-        if (host.isConfirming(kConfirmDeleteId)) {
+    if (confirmingSnap_) {
+        if (action.isBack() || !host.isConfirming(kConfirmDeleteId)) {
             host.clearConfirm();
             confirmingSnap_ = false;
-            host.invalidate(Dirty::Content | Dirty::Footer);
-            return ui::ScreenResult::Stay;
-        }
-        return ui::ScreenResult::Pop;
-    }
-
-    if (action.isPress() && (action.ch == 'r' || action.ch == 'R')) {
-        host.clearConfirm();
-        confirmingSnap_ = false;
-        scanLittleFs(host);
-        host.toast("Refreshed", ToastTone::Info);
-        return ui::ScreenResult::Stay;
-    }
-
-    if (count_ == 0) return ui::ScreenResult::Stay;
-
-    const bool isDelKey = action.isPress() &&
-        (action.kind == ui::ActionKind::Delete || action.ch == 'x' || action.ch == 'X');
-    if (isDelKey) {
-        if (!host.isConfirming(kConfirmDeleteId)) {
-            host.requestConfirm(kConfirmDeleteId, 2500u);
-            confirmingSnap_ = true;
-            host.invalidate(Dirty::Content | Dirty::Footer);
-        } else {
+            host.invalidate(Dirty::All);
+        } else if (action.isPress() && action.isSelect()) {
             host.clearConfirm();
             deleteSelected(host);
         }
         return ui::ScreenResult::Stay;
     }
-
-    if (host.isConfirming(kConfirmDeleteId) && action.isSelect() && action.isPress()) {
-        host.clearConfirm();
-        deleteSelected(host);
+    if (action.isBack()) {
+        if (view_ == View::List) return ui::ScreenResult::Pop;
+        view_ = View::List;
+        host.invalidate(Dirty::All);
         return ui::ScreenResult::Stay;
     }
-
+    if (action.isPress() && (action.ch == 'r' || action.ch == 'R')) {
+        view_ = View::List;
+        scanLittleFs(host);
+        if (fsReady_) host.toast("Refreshed", ToastTone::Info);
+        return ui::ScreenResult::Stay;
+    }
+    if (!count_ || list_.selected() >= count_) return ui::ScreenResult::Stay;
+    if (action.isPress() && (action.isDelete() || action.ch == 'x' || action.ch == 'X')) {
+        host.requestConfirm(kConfirmDeleteId, 5000u);
+        confirmingSnap_ = true;
+        host.invalidate(Dirty::All);
+        return ui::ScreenResult::Stay;
+    }
+    if (view_ == View::Inspect) {
+        if (action.isPress() && action.isSelect()) {
+            if (kbcValid_) launchVm(host, files_[list_.selected()].slug);
+            else host.toast("Reinstall over USB", ToastTone::Warn);
+        } else if (action.isPress() && action.isAction()) {
+            view_ = View::List;
+            host.invalidate(Dirty::All);
+        }
+        return ui::ScreenResult::Stay;
+    }
     if (action.isPress() && (action.isAction() || action.ch == 'i' || action.ch == 'I')) {
-        host.clearConfirm();
-        confirmingSnap_ = false;
         inspectSelected();
         host.invalidate(Dirty::All);
+        return ui::ScreenResult::Stay;
+    }
+    if (total_ > kMaxFiles && (action.isLeft() || action.isRight())) {
+        if (!action.repeat) {
+            if (action.isRight()) pageStart_ = pageStart_ + kMaxFiles >= total_ ? 0 : pageStart_ + kMaxFiles;
+            else pageStart_ = pageStart_ ? pageStart_ - kMaxFiles : ((total_ - 1) / kMaxFiles) * kMaxFiles;
+            scanLittleFs(host);
+            list_.configure(static_cast<uint16_t>(count_), host.profile().visibleRows);
+        }
         return ui::ScreenResult::Stay;
     }
 
@@ -593,7 +560,7 @@ ui::ListItem AddonsModule::provideItem(const void* ctx, uint16_t index) {
     item.title = f.slug;
     item.badge = "VM";
     item.icon = ui::ModuleIcon::Script;
-    item.showNumber = false;
+    item.showNumber = true;
     item.showChevron = true;
     if (rctx->theme) {
         item.badgeColor = rctx->theme->accentBright;
@@ -610,16 +577,25 @@ void AddonsModule::onDraw(const ui::UiHost& host, ui::BandPainter& p) {
     const auto& t = host.theme();
     const auto& panel = host.profile().panelRect();
 
+    if (confirmingSnap_ && list_.selected() < count_) {
+        ui::drawCard(p, t, panel, true);
+        p.drawTextMidLeft("Delete add-on?", panel.x + 12, panel.y + 17, t.danger, ui::FontRole::Heading);
+        p.drawTextEllipsized(files_[list_.selected()].slug, panel.x + 12, panel.y + 40, panel.w - 24,
+                             t.textPrimary, ui::FontRole::Title);
+        p.drawTextMidLeft("Saved data will also be deleted.", panel.x + 12, panel.y + 61, t.textSecondary);
+        p.drawTextMidLeft("Press Enter to confirm", panel.x + 12, panel.y + 81, t.textPrimary);
+        return;
+    }
+
     if (view_ == View::Inspect && list_.selected() < count_) {
         const auto& item = files_[list_.selected()];
-        const bool confirming = host.isConfirming(kConfirmDeleteId);
 
         const ui::Rect hdrRect{panel.x, panel.y, panel.w, 30};
         if (p.intersects(hdrRect.y, hdrRect.h)) {
-            ui::drawCard(p, t, hdrRect, confirming);
-            const char* badge = confirming ? "CONFIRM?" : "VM";
-            const uint16_t bFg = confirming ? t.bg : t.onAccent;
-            const uint16_t bBg = confirming ? t.danger : t.accent;
+            ui::drawCard(p, t, hdrRect);
+            const char* badge = kbcValid_ ? "VM" : "ERR";
+            const uint16_t bFg = kbcValid_ ? t.onAccent : t.bg;
+            const uint16_t bBg = kbcValid_ ? t.accent : t.danger;
             ui::drawBadge(p, t, static_cast<int16_t>(hdrRect.right() - 8),
                           static_cast<int16_t>(hdrRect.y + 10), badge, bFg, bBg);
 
@@ -627,7 +603,7 @@ void AddonsModule::onDraw(const ui::UiHost& host, ui::BandPainter& p) {
                                  static_cast<int16_t>(hdrRect.y + 10),
                                  static_cast<int16_t>(hdrRect.w - 64), t.textPrimary, ui::FontRole::Title);
 
-            char sub[40]{};
+            char sub[64]{};
             snprintf(sub, sizeof(sub), "%s · %lu B", item.slug, static_cast<unsigned long>(item.sizeBytes));
             p.drawTextEllipsized(sub, static_cast<int16_t>(hdrRect.x + 9),
                                  static_cast<int16_t>(hdrRect.y + 23),
@@ -662,7 +638,8 @@ void AddonsModule::onDraw(const ui::UiHost& host, ui::BandPainter& p) {
 
     RenderCtx rctx{this, &t};
     list_.draw(p, t, host.profile(), &AddonsModule::provideItem, &rctx,
-               "No add-ons yet", "Connect USB-C -> Update on krax.app");
+               fsReady_ ? "No add-ons yet" : "Storage unavailable",
+               fsReady_ ? "Install via USB-C" : "Press R to retry");
 }
 
 const char* AddonsModule::title() const {
@@ -682,6 +659,9 @@ bool AddonsModule::statusChip(const ui::UiHost& host, char* out, size_t maxLen, 
         if (vm_->hasError()) {
             outColor = t.danger;
             snprintf(out, maxLen, "ERR");
+        } else if (vm_->debug.paused) {
+            outColor = t.warn;
+            snprintf(out, maxLen, "PC %u", vm_->debug.pc);
         } else {
             const uint8_t pct = vm_->loadPct();
             outColor = pct >= 85 ? t.danger : (pct >= 60 ? t.warn : t.ok);
@@ -696,7 +676,10 @@ bool AddonsModule::statusChip(const ui::UiHost& host, char* out, size_t maxLen, 
     }
     if (count_ > 0) {
         outColor = t.accentBright;
-        snprintf(out, maxLen, "%u", static_cast<unsigned>(count_));
+        if (total_ > kMaxFiles) {
+            snprintf(out, maxLen, "%u/%u", static_cast<unsigned>(pageStart_ / kMaxFiles + 1),
+                     static_cast<unsigned>((total_ - 1) / kMaxFiles + 1));
+        } else snprintf(out, maxLen, "%u", static_cast<unsigned>(count_));
         return true;
     }
     return false;
@@ -704,6 +687,16 @@ bool AddonsModule::statusChip(const ui::UiHost& host, char* out, size_t maxLen, 
 
 const ui::KeyHint* AddonsModule::footerHints(size_t& outCount) const {
     if (view_ == View::Running) {
+        if (vm_ && vm_->hasError()) {
+            static constexpr ui::KeyHint hints[] = {{"Ent", "Retry"}, {"Esc", "Add-ons"}};
+            outCount = 2;
+            return hints;
+        }
+        if (vm_ && vm_->debug.paused) {
+            static constexpr ui::KeyHint hints[] = {{"USB", "Paused"}, {"G0", "Stop"}};
+            outCount = 2;
+            return hints;
+        }
         if (vm_ && vm_->hasCustomFooter()) {
             return vm_->customFooterHints(outCount);
         }
@@ -721,6 +714,11 @@ const ui::KeyHint* AddonsModule::footerHints(size_t& outCount) const {
     if (count_ == 0) {
         outCount = sizeof(kEmptyHints) / sizeof(kEmptyHints[0]);
         return kEmptyHints;
+    }
+    if (total_ > kMaxFiles) {
+        static constexpr ui::KeyHint hints[] = {{"←→", "Page"}, {"Ent", "Run"}, {"Tab", "Info"}};
+        outCount = 3;
+        return hints;
     }
     outCount = sizeof(kListKbcHints) / sizeof(kListKbcHints[0]);
     return kListKbcHints;

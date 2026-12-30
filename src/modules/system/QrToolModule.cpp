@@ -6,7 +6,7 @@
 namespace krax {
 
 namespace {
-constexpr const char* kDefaultUrl = "https://kraxfw.local";
+constexpr const char* kDefaultUrl = "https://github.com/Kraxapp/KraxFW";
 constexpr const char* kHelloText = "Hello from Cardputer-Adv!";
 
 constexpr int16_t kQrBoxX = 6;
@@ -18,7 +18,7 @@ constexpr int16_t kQrMinQuietPx = 4;
 constexpr int16_t kInfoX = kQrBoxX + kQrBoxSize + 12;
 constexpr int16_t kInfoW = ui::Layout::kW - kInfoX - 14;
 
-void drawEditor(ui::BandPainter& p, const ui::Theme& t, const char* text, unsigned limit) {
+void drawEditor(ui::BandPainter& p, const ui::Theme& t, const char* text, unsigned cursor, unsigned limit) {
     using ui::FontRole;
     const ui::Rect field{6, 43, 228, 30};
     char count[12];
@@ -29,13 +29,18 @@ void drawEditor(ui::BandPainter& p, const ui::Theme& t, const char* text, unsign
     if (p.intersects(field.y, field.h)) {
         ui::drawCard(p, t, field);
         p.drawRoundRect(field, 6, t.accentBright);
-        const char* tail = text;
-        while (*tail && p.textWidth(tail, FontRole::Mono) > field.w - 20) ++tail;
+        char prefix[65]{};
+        memcpy(prefix, text, cursor);
+        const char* tail = prefix;
+        while (*tail && p.textWidth(tail, FontRole::Mono) > field.w - 24) ++tail;
+        const int16_t caretX = 15 + p.textWidth(tail, FontRole::Mono);
         p.drawTextMidLeft(tail, 14, field.midY(), t.textPrimary, FontRole::Mono);
-        p.fillRect(15 + p.textWidth(tail, FontRole::Mono), field.midY() - 6, 2, 12, t.accentBright);
+        p.fillRect(caretX, field.midY() - 6, 2, 12, t.accentBright);
+        const int16_t right = field.right() - caretX - 10;
+        if (right > 5) p.drawTextEllipsized(text + cursor, caretX + 3, field.midY(), right, t.textPrimary, FontRole::Mono);
     }
     ui::drawCard(p, t, {6, 76, 228, 42});
-    p.drawTextMidLeft("Preview", 14, 87, t.textSecondary, FontRole::Micro);
+    p.drawTextMidLeft("Fn + arrows to move cursor", 14, 87, t.textSecondary, FontRole::Micro);
     p.drawTextEllipsized(*text ? text : "(empty)", 14, 104, 212, t.textPrimary, FontRole::Body);
 }
 } // namespace
@@ -50,7 +55,34 @@ void QrToolModule::onEnter(AppContext& ctx) {
         snprintf(customText_, sizeof(customText_), "%s", kDefaultUrl);
     }
 
-    loadWifiPreset(ctx);
+    hideWifi();
+    regenerate();
+    ctx.requestDirty(Dirty::All);
+}
+
+void QrToolModule::hideWifi() {
+    hasWifi_ = false;
+    memset(wifiPayload_, 0, sizeof(wifiPayload_));
+    memset(qrBuf_, 0, sizeof(qrBuf_));
+    qr_ = {};
+}
+
+void QrToolModule::onExit(AppContext&) {
+    hideWifi();
+}
+
+void QrToolModule::onTick(AppContext& ctx, uint32_t nowMs) {
+    if (hasWifi_ && nowMs - shownAt_ >= 30000u) {
+        hideWifi();
+        regenerate();
+        ctx.requestDirty(Dirty::All);
+    }
+}
+
+void QrToolModule::selectPreset(AppContext& ctx, uint8_t preset) {
+    if (preset_ == 1) hideWifi();
+    preset_ = preset;
+    if (preset_ != 1) prevNonWifiPreset_ = preset_;
     regenerate();
     ctx.requestDirty(Dirty::All);
 }
@@ -107,6 +139,7 @@ void QrToolModule::loadWifiPreset(AppContext& ctx) {
     }
     if (ok) {
         hasWifi_ = true;
+        shownAt_ = millis();
     } else {
         wifiPayload_[0] = '\0';
     }
@@ -165,7 +198,7 @@ ModuleResult QrToolModule::onInput(AppContext& ctx, const KeyEvent& ev) {
             ctx.requestDirty(Dirty::Content);
             return ModuleResult::Stay;
         }
-        const TextEditAction act = editInput_.handleKey(ev, true);
+        const TextEditAction act = editInput_.handleKey(ev, true, true);
         if (act == TextEditAction::Changed) {
             ctx.requestDirty(Dirty::Content);
         } else if (act == TextEditAction::Cancel) {
@@ -195,48 +228,22 @@ ModuleResult QrToolModule::onInput(AppContext& ctx, const KeyEvent& ev) {
     if (!ev.isPressOrRepeat()) return ModuleResult::Stay;
 
     if (ev.code == KeyCode::Char && ev.ch >= '1' && ev.ch <= '4') {
-        preset_ = ev.ch - '1';
-        if (preset_ == 1) loadWifiPreset(ctx);
-        else prevNonWifiPreset_ = preset_;
-        regenerate();
-        ctx.requestDirty(Dirty::Content | Dirty::StatusBar);
-        return ModuleResult::Stay;
-    }
-    if (ev.isLeft()) {
-        preset_ = static_cast<uint8_t>((preset_ + kPresetCount - 1u) % kPresetCount);
-        if (preset_ != 1) prevNonWifiPreset_ = preset_;
-        else loadWifiPreset(ctx);
-        regenerate();
-        ctx.requestDirty(Dirty::Content | Dirty::StatusBar);
-        return ModuleResult::Stay;
-    }
-
-    if (ev.isRight()) {
-        preset_ = static_cast<uint8_t>((preset_ + 1u) % kPresetCount);
-        if (preset_ != 1) prevNonWifiPreset_ = preset_;
-        else loadWifiPreset(ctx);
-        regenerate();
-        ctx.requestDirty(Dirty::Content | Dirty::StatusBar);
-        return ModuleResult::Stay;
-    }
-
-    if (ev.code == KeyCode::Tab) {
+        selectPreset(ctx, ev.ch - '1');
+    } else if (ev.isLeft() || ev.isRight()) {
+        selectPreset(ctx, (preset_ + (ev.isLeft() ? kPresetCount - 1u : 1u)) % kPresetCount);
+    } else if (ev.type == KeyEventType::Press && ev.code == KeyCode::Tab) {
+        selectPreset(ctx, preset_ == 1 ? prevNonWifiPreset_ : 1);
+    } else if (ev.type == KeyEventType::Press && ev.isSelect()) {
         if (preset_ == 1) {
-            preset_ = prevNonWifiPreset_;
-        } else {
-            prevNonWifiPreset_ = preset_;
-            preset_ = 1;
-            loadWifiPreset(ctx);
-        }
-        regenerate();
-        ctx.requestDirty(Dirty::Content | Dirty::StatusBar);
-        return ModuleResult::Stay;
-    }
-
-    if (ev.type == KeyEventType::Press && ev.isSelect()) {
-        beginEdit();
+            // Never copy a WiFi payload into the plain text editor.
+            if (hasWifi_) hideWifi();
+            else {
+                loadWifiPreset(ctx);
+                if (!hasWifi_) ctx.showToastTone("Saved WiFi unavailable", ToastTone::Warn);
+            }
+            regenerate();
+        } else beginEdit();
         ctx.requestDirty(Dirty::All);
-        return ModuleResult::Stay;
     }
 
     return ModuleResult::Stay;
@@ -246,7 +253,7 @@ void QrToolModule::onRender(AppContext& ctx, ui::BandPainter& p) {
     const auto& t = ctx.getTheme(ctx.config);
 
     if (editing_) {
-        drawEditor(p, t, editInput_.c_str(), kTextMaxLen);
+        drawEditor(p, t, editInput_.c_str(), editInput_.cursor(), kTextMaxLen);
         return;
     }
     const ui::Rect qrBox{kQrBoxX, kQrBoxY, kQrBoxSize, kQrBoxSize};
@@ -272,17 +279,17 @@ void QrToolModule::onRender(AppContext& ctx, ui::BandPainter& p) {
             }
         }
     } else {
-        const char* msg = (qrStatus_ == QrStatus::TooLong) ? "Too long" : (preset_ == 1 ? "No WiFi" : "No data");
+        const char* msg = (qrStatus_ == QrStatus::TooLong) ? "Too long" : (preset_ == 1 ? "Hidden" : "No data");
         p.drawTextMidCentered(msg, qrBox.midX(), static_cast<int16_t>(qrBox.midY() - 5),
                               t.qrInk(), ui::FontRole::Title);
-        p.drawTextMidCentered(preset_ == 1 ? "Save in WiFi" : "Press Ent", qrBox.midX(),
+        p.drawTextMidCentered(preset_ == 1 ? "Enter to show" : "Press Ent", qrBox.midX(),
                               static_cast<int16_t>(qrBox.midY() + 8), t.qrInk(),
                               ui::FontRole::Micro);
     }
 
     ui::drawCard(p, t, {106, 21, 128, 96});
     p.drawTextEllipsized(presetTitle(), kInfoX, 34, kInfoW, t.textPrimary, ui::FontRole::Title);
-    const char* preview = preset_ == 1 && hasWifi_ ? "WiFi QR" : activePayload();
+    const char* preview = preset_ == 1 ? (hasWifi_ ? "Hides after 30s" : "Share only with trusted devices") : activePayload();
     for (int row = 0; row < 3 && *preview; ++row) {
         char line[24]{};
         size_t n = 0;
@@ -346,6 +353,12 @@ const ui::KeyHint* QrToolModule::footerHints(size_t& outCount) const {
         };
         outCount = 3;
         return kEditHints;
+    }
+    if (preset_ == 1) {
+        static constexpr ui::KeyHint show[] = {{"←→", "Preset"}, {"Ent", "Show"}, {"Esc", "Back"}};
+        static constexpr ui::KeyHint hide[] = {{"←→", "Preset"}, {"Ent", "Hide"}, {"Esc", "Back"}};
+        outCount = 3;
+        return hasWifi_ ? hide : show;
     }
     static constexpr ui::KeyHint kViewHints[] = {
         {"←→", "Preset"},

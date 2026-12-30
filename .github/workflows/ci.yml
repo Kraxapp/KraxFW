@@ -28,6 +28,14 @@ jobs:
             -o /tmp/test_core
           /tmp/test_core
 
+      - name: Test compiler and firmware runtime together
+        run: |
+          npm --prefix lang test
+          g++ -std=gnu++17 -Wall -Wextra -Werror -Isrc -Iinclude \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            test/test_runtime/test_main.cpp -o /tmp/test_runtime
+          node --experimental-strip-types test/test_runtime/fixtures.mjs /tmp/test_runtime
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"

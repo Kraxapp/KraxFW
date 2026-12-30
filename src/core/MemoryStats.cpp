@@ -4,6 +4,8 @@
 #include <esp_chip_info.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
+#include <esp_ota_ops.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -70,15 +72,18 @@ MemorySnapshot captureMemorySnapshot() {
     s.minFreeHeap = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     s.maxAllocBlock = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     s.flashSize = ESP.getFlashChipSize();
-    s.sketchUsed = ESP.getSketchSize();
-    s.sketchFree = ESP.getFreeSketchSpace();
+    // getFreeSketchSpace() returns the capacity of the next OTA slot.
+    static const auto* running = esp_ota_get_running_partition();
+    static const uint32_t used = ESP.getSketchSize();
+    s.sketchUsed = used;
+    s.sketchFree = running && running->size > used ? running->size - used : 0;
     s.cpuFreqMhz = ESP.getCpuFreqMHz();
     s.psramSize = ESP.getPsramSize();
     s.stackFreeBytes = static_cast<uint32_t>(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t));
     s.chipCores = info.cores;
     s.chipRevision = info.revision;
     s.chipModel = ESP.getChipModel();
-    s.uptimeSec = millis() / 1000u;
+    s.uptimeSec = static_cast<uint32_t>(esp_timer_get_time() / 1000000);
     return s;
 }
 

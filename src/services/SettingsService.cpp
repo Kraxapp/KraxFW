@@ -65,24 +65,29 @@ void SettingsService::setLegendNav(bool on) {
     config_.keyLegendNav = on;
 }
 
-void SettingsService::resetDefaults() {
-    hal_.settings.resetDefaults(config_);
-    hal_.display.setBrightness(config_.brightness);
+Error SettingsService::resetDefaults() {
+    const Error err = hal_.settings.resetDefaults(config_);
+    if (err == Error::None) hal_.display.setBrightness(config_.brightness);
+    return err;
 }
 
 Error SettingsService::save() {
     return hal_.settings.save(config_);
 }
 
-void SettingsService::reboot() {
-    hal_.settings.save(config_);
+Error SettingsService::reboot() {
+    const Error err = save();
+    if (err != Error::None) return err;
     hal_.power.reboot();
+    return Error::None;
 }
 
-void SettingsService::deepSleep() {
-    hal_.settings.save(config_);
+Error SettingsService::deepSleep() {
+    const Error err = save();
+    if (err != Error::None) return err;
     hal_.display.sleep();
     hal_.power.enterDeepSleep();
+    return Error::None;
 }
 
 } // namespace krax

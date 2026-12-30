@@ -31,7 +31,7 @@ ui::ScreenResult PowerInfoModule::onAction(ui::UiHost& host, const ui::InputActi
         return ui::ScreenResult::Pop;
     }
 
-    if (action.isAction()) {
+    if (action.isAction() && action.isPress()) {
         host.services().power.resetMinMax();
         host.toast("Min/Max reset", ToastTone::Ok);
         host.invalidate(Dirty::Content);
@@ -46,7 +46,11 @@ ui::ScreenResult PowerInfoModule::onAction(ui::UiHost& host, const ui::InputActi
             return ui::ScreenResult::Stay;
         }
         host.clearConfirm();
-        host.services().power.enterDeepSleep();
+        confirmingSnapshot_ = false;
+        if (host.services().settings.deepSleep() != Error::None) {
+            host.toast("Save failed - sleep cancelled", ToastTone::Err);
+            host.invalidate(Dirty::Content | Dirty::Footer);
+        }
         return ui::ScreenResult::Stay;
     }
 

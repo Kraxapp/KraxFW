@@ -1,13 +1,14 @@
 #include "KraxVm.hpp"
 #include "BoardConfig.hpp"
 #include "core/IrModel.hpp"
-#include "core/LittleFsMount.hpp"
+#include "AddonStoreFile.hpp"
+#include "core/Utf8.hpp"
 #include "core/Logger.hpp"
 #include "hal/BoardPins.hpp"
 #include "services/ServiceHub.hpp"
 #include "ui/Theme.hpp"
 #include <Arduino.h>
-#include <LittleFS.h>
+#include <cerrno>
 #include <NimBLEDevice.h>
 #include <WiFi.h>
 #include <Wire.h>
@@ -29,7 +30,6 @@ namespace {
 
 constexpr i2s_port_t kMicI2sPort = I2S_NUM_0;
 constexpr uint32_t   kMicSampleRate = 16000;
-constexpr size_t     kKvMaxFileBytes = 2048;
 
 ui::FontRole parseFontRole(const KraxVm& vm, const Value& v) {
     if (v.type == Value::StrRef) {
@@ -45,24 +45,6 @@ ui::FontRole parseFontRole(const KraxVm& vm, const Value& v) {
     const int32_t idx = KraxVm::asInt(v);
     if (idx < 0 || idx > 5) return ui::FontRole::Body;
     return static_cast<ui::FontRole>(idx);
-}
-
-bool looksLikeFontRoleToken(const KraxVm&, const Value&) = delete;
-
-size_t utf8ByteOffset(const char* s, int32_t codepointIdx) {
-    if (!s || codepointIdx <= 0) return 0;
-    size_t pos = 0;
-    int32_t cp = 0;
-    while (s[pos] != '\0' && cp < codepointIdx) {
-        const uint8_t b = static_cast<uint8_t>(s[pos]);
-        if ((b & 0x80u) == 0) pos += 1;
-        else if ((b & 0xE0u) == 0xC0u) pos += (s[pos + 1] ? 2 : 1);
-        else if ((b & 0xF0u) == 0xE0u) pos += (s[pos + 1] && s[pos + 2] ? 3 : 1);
-        else if ((b & 0xF8u) == 0xF0u) pos += (s[pos + 1] && s[pos + 2] && s[pos + 3] ? 4 : 1);
-        else pos += 1;
-        ++cp;
-    }
-    return pos;
 }
 
 uint8_t parseAlign(const KraxVm& vm, const Value& v) {
@@ -291,119 +273,6 @@ bool ensureImuSample(KraxVm::BridgeHw& hw, I2cBus& bus, uint32_t nowMs) {
         }
     }
     return true;
-}
-
-void sanitizeKvToken(const char* src, char* dst, size_t maxLen, bool isKey) {
-    if (!dst || maxLen == 0) return;
-    if (!src) {
-        dst[0] = '\0';
-        return;
-    }
-    size_t j = 0;
-    for (size_t i = 0; src[i] != '\0' && j + 1 < maxLen; ++i) {
-        char c = src[i];
-        if (c == '\r' || c == '\n') c = ' ';
-        if (isKey && c == '=') c = '_';
-        dst[j++] = c;
-    }
-    dst[j] = '\0';
-}
-
-bool readLineFromFile(File& f, char* out, size_t maxLen) {
-    if (!f.available()) return false;
-    size_t pos = 0;
-    while (f.available()) {
-        const int c = f.read();
-        if (c < 0 || c == '\n') break;
-        if (c == '\r') continue;
-        if (pos + 1 < maxLen) out[pos++] = static_cast<char>(c);
-    }
-    out[pos] = '\0';
-    return true;
-}
-
-bool kvGet(const char* slug, const char* key, char* outVal, size_t outSize) {
-    if (!slug || !slug[0] || !key || !key[0] || !outVal || outSize == 0) return false;
-    if (!ensureLittleFsMounted(true)) return false;
-
-    char path[64]{};
-    snprintf(path, sizeof(path), "/addons/%.40s.kv", slug);
-    File f = LittleFS.open(path, FILE_READ);
-    if (!f) return false;
-
-    char cleanKey[48]{};
-    sanitizeKvToken(key, cleanKey, sizeof(cleanKey), true);
-    const size_t klen = strlen(cleanKey);
-
-    char line[160]{};
-    bool found = false;
-    while (readLineFromFile(f, line, sizeof(line))) {
-        if (strncmp(line, cleanKey, klen) == 0 && line[klen] == '=') {
-            snprintf(outVal, outSize, "%s", line + klen + 1);
-            found = true;
-            break;
-        }
-    }
-    f.close();
-    return found;
-}
-
-bool kvSet(const char* slug, const char* key, const char* val, bool removeKey) {
-    if (!slug || !slug[0] || !key || !key[0]) return false;
-    if (!ensureLittleFsMounted(true)) return false;
-    if (!LittleFS.exists("/addons")) LittleFS.mkdir("/addons");
-
-    char path[64]{};
-    char tmpPath[72]{};
-    snprintf(path, sizeof(path), "/addons/%.40s.kv", slug);
-    snprintf(tmpPath, sizeof(tmpPath), "/addons/%.40s.kv.tmp", slug);
-
-    char cleanKey[48]{};
-    char cleanVal[96]{};
-    sanitizeKvToken(key, cleanKey, sizeof(cleanKey), true);
-    sanitizeKvToken(val, cleanVal, sizeof(cleanVal), false);
-    if (!cleanKey[0]) return false;
-    const size_t klen = strlen(cleanKey);
-
-    File dst = LittleFS.open(tmpPath, FILE_WRITE);
-    if (!dst) return false;
-
-    size_t writtenBytes = 0;
-    uint16_t entryCount = 0;
-    if (LittleFS.exists(path)) {
-        File src = LittleFS.open(path, FILE_READ);
-        if (src) {
-            char line[160]{};
-            while (readLineFromFile(src, line, sizeof(line))) {
-                if (!line[0]) continue;
-                if (strncmp(line, cleanKey, klen) == 0 && line[klen] == '=') continue;
-                const size_t llen = strlen(line);
-                if (entryCount >= 64 || writtenBytes + llen + 1u > kKvMaxFileBytes) break;
-                dst.print(line);
-                dst.print('\n');
-                writtenBytes += llen + 1u;
-                ++entryCount;
-            }
-            src.close();
-        }
-    }
-
-    if (!removeKey) {
-        const size_t addLen = klen + 1u + strlen(cleanVal) + 1u;
-        if (writtenBytes + addLen > kKvMaxFileBytes) {
-            dst.close();
-            LittleFS.remove(tmpPath);
-            return false;
-        }
-        dst.print(cleanKey);
-        dst.print('=');
-        dst.print(cleanVal);
-        dst.print('\n');
-    }
-    dst.close();
-
-    if (LittleFS.exists(path)) LittleFS.remove(path);
-    return LittleFS.rename(tmpPath, path);
 }
 
 bool isGrovePin(int32_t pin) {
@@ -754,7 +623,7 @@ Value KraxVm::dispatchSyscall(ui::UiHost& host, uint16_t sysId, const Value* arg
                 char hintLine[48]{};
                 valueToStr(arg(0), hintLine, sizeof(hintLine));
                 if (hintLine[0] != '\0') {
-                    snprintf(ls[0], sizeof(ls[0]), "%.15s", hintLine);
+                    utf8::copy(ls[0], sizeof(ls[0]), hintLine);
                     pairs = 1;
                 }
             } else {
@@ -764,8 +633,9 @@ Value KraxVm::dispatchSyscall(ui::UiHost& host, uint16_t sysId, const Value* arg
                     ++pairs;
                 }
             }
-            setCustomFooter(ks[0], ls[0], ks[1], ls[1], ks[2], ls[2], pairs);
-            host.invalidate(Dirty::Footer);
+            if (setCustomFooter(ks[0], ls[0], ks[1], ls[1], ks[2], ls[2], pairs)) {
+                host.invalidate(Dirty::Footer);
+            }
             return Value::nil();
         }
         case KbcSys::UiTheme:
@@ -1002,22 +872,23 @@ Value KraxVm::dispatchSyscall(ui::UiHost& host, uint16_t sysId, const Value* arg
         case KbcSys::SysExit:
             requestStop();
             return Value::nil();
-        case KbcSys::StoreGet: {
-            char key[48]{};
-            char val[96]{};
-            valueToStr(arg(0), key, sizeof(key));
-            if (kvGet(slug_, key, val, sizeof(val))) {
-                return allocDynStr(val);
-            }
-            return argc >= 2 ? arg(1) : Value::nil();
-        }
+        case KbcSys::StoreGet:
         case KbcSys::StoreSet: {
-            char key[48]{};
-            char val[96]{};
+            const bool read = sysId == KbcSys::StoreGet;
+            const Value missing = read ? (argc >= 2 ? arg(1) : Value::nil()) : Value::boolean(false);
+            if (!store_) store_.reset(new (std::nothrow) AddonStore);
+            if (!store_) return missing;
+
+            AddonStoreFile file(slug_);
+            char key[AddonStore::kKeyBytes + 1]{};
+            char val[AddonStore::kValueBytes + 1]{};
+            if (arg(0).type == Value::StrRef && strlen(resolveStr(arg(0))) >= sizeof(key)) return missing;
             valueToStr(arg(0), key, sizeof(key));
-            const bool removeKey = (argc < 2 || arg(1).type == Value::Nil);
-            if (!removeKey) valueToStr(arg(1), val, sizeof(val));
-            return Value::boolean(kvSet(slug_, key, val, removeKey));
+            if (read) return store_->get(file, key, val) ? allocDynStr(val) : missing;
+            if (arg(1).type == Value::Nil) return Value::boolean(store_->set(file, key, nullptr));
+            if (arg(1).type == Value::StrRef && strlen(resolveStr(arg(1))) >= sizeof(val)) return missing;
+            valueToStr(arg(1), val, sizeof(val));
+            return Value::boolean(store_->set(file, key, val));
         }
 
         // ---------------------------------------------------------------------
@@ -1067,11 +938,13 @@ Value KraxVm::dispatchSyscall(ui::UiHost& host, uint16_t sysId, const Value* arg
             const int32_t lo = asInt(arg(0));
             const int32_t hi = asInt(arg(1));
             if (hi <= lo) return Value::integer(lo);
-            const uint32_t span = static_cast<uint32_t>(hi - lo) + 1u;
-            return Value::integer(lo + static_cast<int32_t>(r % span));
+            const uint32_t span = static_cast<uint32_t>(hi) - static_cast<uint32_t>(lo) + 1u;
+            // A wrapped span of 0 represents the full 32-bit range.
+            return Value::integer(static_cast<int32_t>(static_cast<uint32_t>(lo) + (span ? r % span : r)));
         }
         case KbcSys::MathFloor:
-            return Value::integer(static_cast<int32_t>(floorf(asFloat(arg(0)))));
+            if (arg(0).type == Value::Int) return arg(0);
+            return Value::integer(asInt(Value::floating(floorf(asFloat(arg(0))))));
         case KbcSys::StrLen:
             if (arg(0).type == Value::ArrRef) {
                 const VmArray* arr = getArray(arg(0));
@@ -1086,14 +959,14 @@ Value KraxVm::dispatchSyscall(ui::UiHost& host, uint16_t sysId, const Value* arg
             const size_t slen = strlen(s);
             int32_t startCp = argc >= 2 ? asInt(arg(1)) : 0;
             if (startCp < 0) startCp = 0;
-            const size_t startByte = utf8ByteOffset(s, startCp);
+            const size_t startByte = utf8::offset(s, startCp);
             if (startByte >= slen) return allocDynStr("", 0);
             if (argc < 3) {
                 return allocDynStr(s + startByte, slen - startByte);
             }
             const int32_t reqCp = asInt(arg(2));
             if (reqCp <= 0) return allocDynStr("", 0);
-            const size_t takeBytes = utf8ByteOffset(s + startByte, reqCp);
+            const size_t takeBytes = utf8::offset(s + startByte, reqCp);
             return allocDynStr(s + startByte, takeBytes);
         }
         case KbcSys::StrNum: {
@@ -1103,13 +976,24 @@ Value KraxVm::dispatchSyscall(ui::UiHost& host, uint16_t sysId, const Value* arg
             if (v.type != Value::StrRef) return Value::nil();
             const char* s = resolveStr(v);
             if (!s || !s[0]) return Value::nil();
+            while (isspace(static_cast<unsigned char>(*s))) ++s;
+            const char* digits = s + (*s == '-' || *s == '+' ? 1 : 0);
+            const bool hex = digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X');
             char* endp = nullptr;
-            if (strchr(s, '.') || strchr(s, 'e') || strchr(s, 'E')) {
+            errno = 0;
+            Value result;
+            if (!hex && strpbrk(s, ".eE")) {
                 const float f = strtof(s, &endp);
-                return (endp != s) ? Value::floating(f) : Value::nil();
+                if (!isfinite(f)) return Value::nil();
+                result = Value::floating(f);
+            } else {
+                const long n = strtol(s, &endp, hex ? 16 : 10);
+                if (errno == ERANGE || n < INT32_MIN || n > INT32_MAX) return Value::nil();
+                result = Value::integer(static_cast<int32_t>(n));
             }
-            const long iv = strtol(s, &endp, 0);
-            return (endp != s) ? Value::integer(static_cast<int32_t>(iv)) : Value::nil();
+            if (endp == s) return Value::nil();
+            while (isspace(static_cast<unsigned char>(*endp))) ++endp;
+            return *endp ? Value::nil() : result;
         }
         case KbcSys::StrStr: {
             char buf[96]{};

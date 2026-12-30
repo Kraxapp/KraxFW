@@ -2,6 +2,7 @@
 
 #include "I2cBus.hpp"
 #include "core/RingBuffer.hpp"
+#include "core/Keypad.hpp"
 #include "core/Types.hpp"
 #include <cstdint>
 
@@ -18,7 +19,7 @@ public:
     bool isReady() const { return ready_; }
     uint8_t modifiers() const { return mods_; }
     uint8_t heldCount() const { return heldCount_; }
-    uint32_t overflowCount() const { return overflowCount_; }
+    uint32_t overflowCount() const { return overflowCount_ + queue_.dropped(); }
     uint32_t busErrorCount() const { return busErrorCount_; }
 
     static constexpr uint8_t kRows = 4;
@@ -28,6 +29,8 @@ private:
     static void IRAM_ATTR isrHandler(void* arg);
 
     bool configureTca();
+    void busFault(uint32_t nowMs);
+    void resetMatrix();
     void processFifoByte(uint8_t raw, uint32_t nowMs);
     void handleMatrixEdge(uint8_t row, uint8_t col, bool pressed, uint8_t rawByte, uint32_t nowMs);
     void emitTranslated(uint8_t row, uint8_t col, KeyEventType type, uint8_t rawByte);
@@ -57,7 +60,7 @@ private:
     uint32_t g0ChangeMs_ = 0;
 
     // I2C fault backoff when INT is stuck low
-    uint32_t backoffUntilMs_ = 0;
+    keypad::Retry retry_{};
     uint32_t busErrorCount_ = 0;
     uint32_t overflowCount_ = 0;
     RingBuffer<KeyEvent, 16> queue_;

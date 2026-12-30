@@ -5,6 +5,7 @@
 #include "core/AnimMath.hpp"
 #include "core/Config.hpp"
 #include "core/NavModel.hpp"
+#include "core/SettingsCodec.hpp"
 #include "core/UsbProvisioner.hpp"
 #include "hal/Hal.hpp"
 #include "modules/IModule.hpp"
@@ -25,7 +26,7 @@ public:
     AppKernel();
 
     bool begin();
-    void tick();
+    void tick(bool pollUsb = true);
 
     static AppKernel* instance() { return s_instance_; }
 
@@ -38,6 +39,7 @@ public:
     void openModule(const char* moduleId) override;
     void pop() override { popRequested_ = true; }
     void applyTheme(uint8_t themeIndex) override;
+    void previewTheme(uint8_t themeIndex) override;
     void applyBrightness(uint8_t pct) override;
     void markConfigDirty() override;
 
@@ -54,6 +56,8 @@ public:
 
 private:
     void handleEvent(const KeyEvent& rawEv);
+    bool handleMenuKey(const KeyEvent& ev, bool home);
+    void wakeDisplay();
     void enterCategory(Category cat);
     void launchModule(size_t regIdx);
     void processPendingModule();
@@ -95,7 +99,6 @@ private:
     char pendingModuleId_[24]{};
 
     uint8_t dirty_ = Dirty::All;
-    uint32_t bootMs_ = 0;
     uint32_t lastUsbPollMs_ = 0;
     uint32_t lastActivityMs_ = 0;
     uint32_t lastHudTickMs_ = 0;
@@ -105,11 +108,11 @@ private:
     bool prevUsbMounted_ = false;
     bool prevBtConnected_ = false;
     bool deepSleeping_ = false;
-    bool userInteracted_ = false;
-    bool bootAutoOpened_ = false;
+    bool shortcuts_ = false;
+    uint8_t updateProgress_ = 0xff;
 
-    bool configDirty_ = false;
-    uint32_t configSaveDueMs_ = 0;
+    settings::PendingSave configSave_{};
+    uint8_t themePreview_ = 0xff;
 
     ActionPulse toastPulse_{};
     ActionPulse navPulse_{};

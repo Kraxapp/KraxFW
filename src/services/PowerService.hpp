@@ -13,10 +13,6 @@ public:
     const PowerTelemetry& telemetry() const { return hal_.power.telemetry(); }
     void refresh(uint32_t nowMs) { hal_.power.update(nowMs, true); }
     void resetMinMax() { hal_.power.resetMinMax(); }
-    void enterDeepSleep() {
-        hal_.display.sleep();
-        hal_.power.enterDeepSleep();
-    }
 
 private:
     Hal& hal_;

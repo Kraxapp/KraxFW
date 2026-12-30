@@ -23,129 +23,137 @@ enum SettingId : uint16_t {
 struct SettingsCtx {
     ServiceHub* svc = nullptr;
     ui::UiHost* host = nullptr;
-    SettingsModule* self = nullptr;
-    char buf[24]{};
+    mutable char buf[24]{};
 };
 
-static SettingsCtx s_ctx{};
-
-void readBrightness(const void*, ui::FormRowState& out) {
-    const auto& cfg = s_ctx.svc->config;
-    snprintf(s_ctx.buf, sizeof(s_ctx.buf), "%u%%", cfg.brightness);
-    out.value = s_ctx.buf;
+void readBrightness(const void* context, ui::FormRowState& out) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
+    const auto& cfg = ctx.svc->config;
+    snprintf(ctx.buf, sizeof(ctx.buf), "%u%%", cfg.brightness);
+    out.value = ctx.buf;
     out.percent = cfg.brightness;
 }
 
-void adjBrightness(void*, int8_t dir, bool repeat) {
+void adjBrightness(void* context, int8_t dir, bool repeat) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
     const int8_t step = repeat ? static_cast<int8_t>(dir * 5) : dir;
-    s_ctx.svc->settings.adjustBrightness(step);
-    s_ctx.host->markConfigDirty();
+    ctx.svc->settings.adjustBrightness(step);
+    ctx.host->markConfigDirty();
 }
 
-void readDim(const void*, ui::FormRowState& out) {
-    const uint16_t sec = s_ctx.svc->config.dimTimeoutSec;
-    if (sec == 0) snprintf(s_ctx.buf, sizeof(s_ctx.buf), "Off");
-    else snprintf(s_ctx.buf, sizeof(s_ctx.buf), "%us", sec);
-    out.value = s_ctx.buf;
+void readDim(const void* context, ui::FormRowState& out) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
+    const uint16_t sec = ctx.svc->config.dimTimeoutSec;
+    if (sec == 0) snprintf(ctx.buf, sizeof(ctx.buf), "Off");
+    else snprintf(ctx.buf, sizeof(ctx.buf), "%us", sec);
+    out.value = ctx.buf;
 }
 
-void adjDim(void*, int8_t dir, bool) {
-    s_ctx.svc->settings.stepDimTimeout(dir);
-    s_ctx.host->markConfigDirty();
+void adjDim(void* context, int8_t dir, bool) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
+    ctx.svc->settings.stepDimTimeout(dir);
+    ctx.host->markConfigDirty();
 }
 
-void readTheme(const void*, ui::FormRowState& out) {
-    const auto& cfg = s_ctx.svc->config;
+void readTheme(const void* context, ui::FormRowState& out) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
+    const auto& cfg = ctx.svc->config;
     const auto& t = ui::themeByIndex(cfg.themeIndex);
-    snprintf(s_ctx.buf, sizeof(s_ctx.buf), "%s %u/%u", t.name,
+    snprintf(ctx.buf, sizeof(ctx.buf), "%s %u/%u", t.name,
              static_cast<unsigned>(cfg.themeIndex + 1),
              static_cast<unsigned>(ui::kThemeCount));
-    out.value = s_ctx.buf;
+    out.value = ctx.buf;
     out.hasSwatch = true;
     out.swatchColor = t.accentBright;
 }
 
-void adjTheme(void*, int8_t dir, bool) {
-    const uint8_t idx = s_ctx.svc->settings.stepTheme(dir);
-    s_ctx.host->applyTheme(idx);
-    s_ctx.host->markConfigDirty();
+void adjTheme(void* context, int8_t dir, bool) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
+    const uint8_t idx = ctx.svc->settings.stepTheme(dir);
+    ctx.host->applyTheme(idx);
+    ctx.host->markConfigDirty();
 }
 
-void readInterface(const void*, ui::FormRowState& out) {
-    const uint8_t s = s_ctx.svc->config.homeStyle < HomeModel::kStyleCount
-        ? s_ctx.svc->config.homeStyle : 0;
+void readInterface(const void* context, ui::FormRowState& out) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
+    const uint8_t s = ctx.svc->config.homeStyle < HomeModel::kStyleCount
+        ? ctx.svc->config.homeStyle : 0;
     out.value = HomeModel::kStyleNames[s];
-    out.valueColor = s_ctx.host->theme().accentBright;
+    out.valueColor = ctx.host->theme().accentBright;
 }
 
-void adjInterface(void*, int8_t dir, bool) {
-    s_ctx.svc->settings.stepHomeStyle(dir);
-    s_ctx.host->markConfigDirty();
+void adjInterface(void* context, int8_t dir, bool) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
+    ctx.svc->settings.stepHomeStyle(dir);
+    ctx.host->markConfigDirty();
 }
 
-void readHeapHud(const void*, ui::FormRowState& out) {
-    out.toggled = s_ctx.svc->config.showHeapHud;
+void readHeapHud(const void* context, ui::FormRowState& out) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
+    out.toggled = ctx.svc->config.showHeapHud;
 }
 
-void adjHeapHud(void*, int8_t dir, bool) {
-    s_ctx.svc->settings.setHeapHud(dir > 0);
-    s_ctx.host->markConfigDirty();
-    s_ctx.host->invalidate(Dirty::StatusBar);
+void adjHeapHud(void* context, int8_t dir, bool) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
+    ctx.svc->settings.setHeapHud(dir > 0);
+    ctx.host->markConfigDirty();
+    ctx.host->invalidate(Dirty::StatusBar);
 }
 
-void selHeapHud(void*, ui::UiHost& host) {
-    s_ctx.svc->settings.toggleHeapHud();
+void selHeapHud(void* context, ui::UiHost& host) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
+    ctx.svc->settings.toggleHeapHud();
     host.markConfigDirty();
     host.invalidate(Dirty::StatusBar);
 }
 
-void readLegendNav(const void*, ui::FormRowState& out) {
-    out.toggled = s_ctx.svc->config.keyLegendNav;
+void readLegendNav(const void* context, ui::FormRowState& out) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
+    out.toggled = ctx.svc->config.keyLegendNav;
 }
 
-void adjLegendNav(void*, int8_t dir, bool) {
-    s_ctx.svc->settings.setLegendNav(dir > 0);
-    s_ctx.host->markConfigDirty();
+void adjLegendNav(void* context, int8_t dir, bool) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
+    ctx.svc->settings.setLegendNav(dir > 0);
+    ctx.host->markConfigDirty();
 }
 
-void selLegendNav(void*, ui::UiHost& host) {
-    s_ctx.svc->settings.toggleLegendNav();
+void selLegendNav(void* context, ui::UiHost& host) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
+    ctx.svc->settings.toggleLegendNav();
     host.markConfigDirty();
 }
 
 void readReset(const void*, ui::FormRowState& out) { out.tag = "CLEAR"; }
-void selReset(void*, ui::UiHost& host) {
-    s_ctx.svc->settings.resetDefaults();
-    host.applyTheme(s_ctx.svc->config.themeIndex);
+void selReset(void* context, ui::UiHost& host) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
+    if (ctx.svc->settings.resetDefaults() != Error::None) {
+        host.toast("Reset failed", ToastTone::Err);
+        return;
+    }
+    host.applyTheme(ctx.svc->config.themeIndex);
     host.toast("Defaults restored", ToastTone::Ok);
 }
 
 void readReboot(const void*, ui::FormRowState& out) { out.tag = "EXEC"; }
-void selReboot(void*, ui::UiHost&) {
-    s_ctx.svc->settings.reboot();
+void selReboot(void* context, ui::UiHost& host) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
+    if (ctx.svc->settings.reboot() != Error::None) host.toast("Save failed - reboot cancelled", ToastTone::Err);
 }
 
 void readSleep(const void*, ui::FormRowState& out) { out.tag = "G0 WAKE"; }
-void selSleep(void*, ui::UiHost&) {
-    s_ctx.svc->settings.deepSleep();
-}
-
-void openPickerFromRow(void*, ui::UiHost& host) {
-    if (s_ctx.self) {
-        ui::InputAction fake{};
-        fake.kind = ui::ActionKind::Action;
-        fake.pressed = true;
-        s_ctx.self->onAction(host, fake);
-    }
+void selSleep(void* context, ui::UiHost& host) {
+    const auto& ctx = *static_cast<const SettingsCtx*>(context);
+    if (ctx.svc->settings.deepSleep() != Error::None) host.toast("Save failed - sleep cancelled", ToastTone::Err);
 }
 
 const ui::FormRowDef kRows[] = {
     {kBrightness,    ui::FormRowKind::Slider,        "Brightness",     readBrightness, adjBrightness, nullptr,           0},
     {kDimTimeout,    ui::FormRowKind::Value,         "Auto-Dim",       readDim,        adjDim,        nullptr,           0},
-    {kTheme,         ui::FormRowKind::Value,         "Theme",          readTheme,      adjTheme,      openPickerFromRow, 0},
+    {kTheme,         ui::FormRowKind::Value,         "Theme",          readTheme,      adjTheme,      nullptr,           0},
     {kInterface,     ui::FormRowKind::Value,         "Interface",      readInterface,  adjInterface,  nullptr,           0},
-    {kHeapHud,       ui::FormRowKind::Toggle,        "Heap HUD",       readHeapHud,    adjHeapHud,    selHeapHud,        0},
-    {kLegendNav,     ui::FormRowKind::Toggle,        "Legend Nav",     readLegendNav,  adjLegendNav,  selLegendNav,      0},
+    {kHeapHud,       ui::FormRowKind::Toggle,        "Load & memory",       readHeapHud,    adjHeapHud,    selHeapHud,        0},
+    {kLegendNav,     ui::FormRowKind::Toggle,        "Arrow legends",     readLegendNav,  adjLegendNav,  selLegendNav,      0},
     {kResetDefaults, ui::FormRowKind::ConfirmAction, "Reset Defaults", readReset,      nullptr,       selReset,          0},
     {kReboot,        ui::FormRowKind::ConfirmAction, "Reboot",         readReboot,     nullptr,       selReboot,         0},
     {kDeepSleep,     ui::FormRowKind::ConfirmAction, "Deep Sleep",     readSleep,      nullptr,       selSleep,          0},
@@ -155,11 +163,8 @@ const ui::FormRowDef kRows[] = {
 
 void SettingsModule::onMount(ui::UiHost& host) {
     host_ = &host;
-    s_ctx.svc = &host.services();
-    s_ctx.host = &host;
-    s_ctx.self = this;
     themePicker_ = false;
-    savedThemeIdx_ = host.services().config.themeIndex;
+    previewIdx_ = host.services().config.themeIndex;
     form_.configure(kRows, sizeof(kRows) / sizeof(kRows[0]), host.profile().visibleRows, 0);
     host.invalidate(Dirty::All);
 }
@@ -169,7 +174,7 @@ void SettingsModule::onTick(ui::UiHost& host, uint32_t nowMs) {
 }
 
 void SettingsModule::openThemePicker(ui::UiHost& host) {
-    savedThemeIdx_ = host.services().config.themeIndex;
+    previewIdx_ = host.services().config.themeIndex;
     themePicker_ = true;
     host.clearConfirm();
     host.invalidate(Dirty::All);
@@ -178,8 +183,8 @@ void SettingsModule::openThemePicker(ui::UiHost& host) {
 bool SettingsModule::statusChip(const ui::UiHost& host, char* out, size_t maxLen, uint16_t& outColor) const {
     if (!themePicker_) return false;
     outColor = host.theme().accentBright;
-    snprintf(out, maxLen, "%u/%u",
-             static_cast<unsigned>(host.services().config.themeIndex + 1),
+    snprintf(out, maxLen, "TRY %u/%u",
+             static_cast<unsigned>(previewIdx_ + 1),
              static_cast<unsigned>(ui::kThemeCount));
     return true;
 }
@@ -190,28 +195,28 @@ ui::ScreenResult SettingsModule::handleThemePicker(ui::UiHost& host, const ui::I
     auto& cfg = host.services().config;
 
     if (action.isBack()) {
-        cfg.themeIndex = savedThemeIdx_;
-        host.applyTheme(savedThemeIdx_);
+        host.applyTheme(cfg.themeIndex);
         themePicker_ = false;
-        host.toast("Reverted", ToastTone::Info);
+        host.toast("Preview cancelled", ToastTone::Info);
         host.invalidate(Dirty::All);
         return ui::ScreenResult::Stay;
     }
     if (action.isSelect() && action.isPress()) {
         themePicker_ = false;
-        host.markConfigDirty();
+        if (cfg.themeIndex != previewIdx_) host.markConfigDirty();
+        host.applyTheme(previewIdx_);
         host.toast(ui::themeByIndex(cfg.themeIndex).name, ToastTone::Ok);
         host.invalidate(Dirty::All);
         return ui::ScreenResult::Stay;
     }
     if (action.isShortcut() && action.index < count) {
-        cfg.themeIndex = action.index;
-        host.applyTheme(cfg.themeIndex);
+        previewIdx_ = action.index;
+        host.previewTheme(previewIdx_);
         host.invalidate(Dirty::All);
         return ui::ScreenResult::Stay;
     }
 
-    int32_t cur = static_cast<int32_t>(cfg.themeIndex);
+    int32_t cur = static_cast<int32_t>(previewIdx_);
     bool moved = false;
     if (action.isRight() || action.isAction()) {
         cur = (cur + 1) % count;
@@ -234,8 +239,8 @@ ui::ScreenResult SettingsModule::handleThemePicker(ui::UiHost& host, const ui::I
         moved = true;
     }
     if (moved) {
-        cfg.themeIndex = static_cast<uint8_t>(cur);
-        host.applyTheme(cfg.themeIndex);
+        previewIdx_ = static_cast<uint8_t>(cur);
+        host.previewTheme(previewIdx_);
         host.invalidate(Dirty::All);
     }
     return ui::ScreenResult::Stay;
@@ -243,26 +248,24 @@ ui::ScreenResult SettingsModule::handleThemePicker(ui::UiHost& host, const ui::I
 
 ui::ScreenResult SettingsModule::onAction(ui::UiHost& host, const ui::InputAction& action) {
     host_ = &host;
-    s_ctx.svc = &host.services();
-    s_ctx.host = &host;
-    s_ctx.self = this;
 
     if (themePicker_) {
         return handleThemePicker(host, action);
     }
-    if (action.isAction() && action.isPress()) {
+    const auto* row = form_.currentRow();
+    if (action.isPress() && (action.isAction() || (action.isSelect() && row && row->id == kTheme))) {
         openThemePicker(host);
         return ui::ScreenResult::Stay;
     }
 
     bool back = false;
-    form_.handleAction(host, &s_ctx, action, back);
+    SettingsCtx ctx{&host.services(), &host};
+    form_.handleAction(host, &ctx, action, back);
     return back ? ui::ScreenResult::Pop : ui::ScreenResult::Stay;
 }
 
 void SettingsModule::drawThemePicker(const ui::UiHost& host, ui::BandPainter& p) const {
     const auto& cur = host.theme();
-    const auto& cfg = host.services().config;
     const auto& panel = host.profile().panelRect();
     constexpr uint8_t kCols = 3;
     constexpr uint8_t kRows = 4;
@@ -283,7 +286,7 @@ void SettingsModule::drawThemePicker(const ui::UiHost& host, ui::BandPainter& p)
         };
         if (!p.intersects(r.y, r.h)) continue;
 
-        const bool sel = (i == cfg.themeIndex);
+        const bool sel = (i == previewIdx_);
         p.fillRoundRect(r, 6, sel ? cur.accentBright : th.surface);
         const ui::Rect inner = r.inset(1, 1);
         p.fillRoundRect(inner, 4, th.surface);
@@ -299,14 +302,12 @@ void SettingsModule::drawThemePicker(const ui::UiHost& host, ui::BandPainter& p)
 }
 
 void SettingsModule::onDraw(const ui::UiHost& host, ui::BandPainter& p) {
-    s_ctx.svc = const_cast<ServiceHub*>(&host.services());
-    s_ctx.host = const_cast<ui::UiHost*>(&host);
-    s_ctx.self = this;
     if (themePicker_) {
         drawThemePicker(host, p);
         return;
     }
-    form_.draw(p, host, &s_ctx);
+    const SettingsCtx ctx{&host_->services(), host_};
+    form_.draw(p, host, &ctx);
 }
 
 const ui::KeyHint* SettingsModule::footerHints(size_t& outCount) const {
@@ -321,7 +322,7 @@ const ui::KeyHint* SettingsModule::footerHints(size_t& outCount) const {
         }
         const auto* row = form_.currentRow();
         if (row && row->id == kTheme) {
-            static constexpr ui::KeyHint kThemes[] = {{"←→", "Try"}, {"Ent", "Palette"}, {"Esc", "Back"}};
+            static constexpr ui::KeyHint kThemes[] = {{"←→", "Switch"}, {"Ent", "Palette"}, {"Esc", "Back"}};
             outCount = 3;
             return kThemes;
         }

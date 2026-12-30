@@ -50,6 +50,7 @@ public:
     virtual void pop() = 0;
 
     virtual void applyTheme(uint8_t themeIndex) = 0;
+    virtual void previewTheme(uint8_t themeIndex) = 0;
     virtual void applyBrightness(uint8_t pct) = 0;
     virtual void markConfigDirty() = 0;
 
@@ -79,6 +80,7 @@ public:
 
     virtual const char* title() const { return nullptr; }
     virtual bool wantsRawKeys() const { return false; }
+    virtual bool keepsAwake() const { return false; }
 
     virtual bool statusChip(const UiHost& host, char* out, size_t maxLen, uint16_t& outColor) const {
         (void)host; (void)out; (void)maxLen; (void)outColor;

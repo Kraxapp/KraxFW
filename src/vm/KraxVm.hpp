@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AddonStore.hpp"
 #include "KbcFormat.hpp"
 #include "hal/I2cBus.hpp"
 #include "hal/Imu.hpp"
@@ -8,6 +9,7 @@
 #include "ui/Screen.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <lgfx/utility/lgfx_qrcode.h>
 
 namespace krax::vm {
@@ -111,6 +113,7 @@ struct DisplayList {
     QRCode   qr{};
     uint8_t  qrBuf[kQrBufSize]{};
     bool     qrValid = false;
+    bool     overflow = false;
 
     void clear();
     uint16_t internText(const char* s);
@@ -194,7 +197,7 @@ public:
     void setDirty(bool dirty = true) { dirty_ = dirty; }
     void requestStop() { stopRequested_ = true; halted_ = true; }
     void setKeepAwake(bool on) { keepAwake_ = on; }
-    void setCustomFooter(const char* k0, const char* l0,
+    bool setCustomFooter(const char* k0, const char* l0,
                          const char* k1, const char* l1,
                          const char* k2, const char* l2, uint8_t count);
 
@@ -254,13 +257,13 @@ private:
 
     bool execute(ui::UiHost& host, uint16_t pc, uint32_t gas, bool resumed);
     void continueDebug(ui::UiHost& host);
-    bool parseAndValidate();
+    bool install(std::unique_ptr<uint8_t[]> bytes, size_t size, const char* slug);
     bool invokeHook(ui::UiHost& host, uint16_t funcIdx, const Value* args, uint8_t argc);
-    bool runDrawHook(ui::UiHost& host);
+    void completeFrame(ui::UiHost& host, bool draw = true);
     Value dispatchSyscall(ui::UiHost& host, uint16_t sysId, const Value* args, uint8_t argc);
 
     void setError(const char* msg);
-    void compactDynStrings();
+    void compactDynStrings(uint8_t pinned = 0xff);
     void gcArrays();
     void markLive(bool* liveStrs, bool* liveArrs) const;
 
@@ -270,8 +273,7 @@ private:
     Value binaryCmp(KbcOp op, const Value& a, const Value& b) const;
     Value binaryBit(KbcOp op, const Value& a, const Value& b) const;
 
-    uint8_t*           bin_ = nullptr;
-    size_t             binSize_ = 0;
+    std::unique_ptr<uint8_t[]> bin_;
     KbcHeader          header_{};
     const uint16_t*    strOffsets_ = nullptr;
     const KbcFuncDesc* funcs_ = nullptr;
@@ -316,6 +318,7 @@ private:
     ui::KeyHint footerHints_[3]{};
     uint8_t     customFooterCount_ = 0;
 
+    std::unique_ptr<AddonStore> store_;
     BridgeHw    hw_{};
 };
 

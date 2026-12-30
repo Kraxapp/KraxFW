@@ -24,6 +24,7 @@ struct Hal {
     Audio audio;
     HidRemote hid;
     HardwareProbe probes{};
+    Error settingsLoadError = Error::None;
 
     bool begin(AppConfig& outConfig);
 };

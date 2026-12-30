@@ -4,6 +4,7 @@
 #include <Arduino.h>
 #endif
 
+#include "Utf8.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -122,6 +123,13 @@ inline void jsonEscape(const char* in, char* out, size_t maxLen) {
                 if (pos + 2 >= maxLen) break;
                 out[pos++] = '\\';
                 out[pos++] = esc;
+            } else if (c >= 0x80u) {
+                const size_t n = utf8::width(in + i);
+                if (!n) { out[pos++] = '?'; continue; }
+                if (pos + n >= maxLen) break;
+                memcpy(out + pos, in + i, n);
+                pos += n;
+                i += n - 1;
             } else if (c >= 0x20u) {
                 out[pos++] = static_cast<char>(c);
             }
@@ -190,68 +198,109 @@ inline const char* findKeyValue(const char* json, const char* key) {
     return nullptr;
 }
 
-/// Extracts and unescapes a top-level JSON string value for `key` into `out`.
-inline bool extractString(const char* json, const char* key, char* out, size_t outSize) {
-    if (!json || !key || !out || outSize == 0) return false;
-    out[0] = '\0';
+namespace detail {
 
-    const char* p = findKeyValue(json, key);
+// A null destination validates without copying. A destination before the
+// opening quote allows the CDC line buffer to double as binary scratch space.
+inline bool readString(const char*& p, char* out = nullptr, size_t capacity = 0) {
     if (!p || *p != '"') return false;
     ++p;
-
-    size_t len = 0;
-    while (*p != '\0' && *p != '"') {
-        if (*p == '\\' && p[1] != '\0') {
-            ++p;
-            const char esc = *p;
-            if (esc == 'u') {
-                uint16_t u1 = 0;
-                if (!detail::parseHex4(p + 1, u1)) {
-                    out[0] = '\0';
-                    return false;
-                }
-                p += 5;
-                uint32_t cp = u1;
-                if (u1 >= 0xD800u && u1 <= 0xDBFFu && p[0] == '\\' && p[1] == 'u') {
-                    uint16_t u2 = 0;
-                    if (detail::parseHex4(p + 2, u2) && u2 >= 0xDC00u && u2 <= 0xDFFFu) {
-                        cp = 0x10000u + (((static_cast<uint32_t>(u1) - 0xD800u) << 10) |
-                                         (static_cast<uint32_t>(u2) - 0xDC00u));
-                        p += 6;
-                    }
-                }
-                if (!detail::appendUtf8(out, outSize, len, cp)) {
-                    out[0] = '\0';
-                    return false;
-                }
-                continue;
+    size_t n = 0;
+    while (*p && *p != '"') {
+        if (static_cast<uint8_t>(*p) < 0x20) return false;
+        if (*p != '\\') {
+            const size_t width = utf8::width(p);
+            if (!width || (out && n + width >= capacity)) return false;
+            if (out) {
+                for (size_t i = 0; i < width; ++i) out[n++] = p[i];
             }
-            char ch = esc;
-            if (esc == 'n') ch = '\n';
-            else if (esc == 'r') ch = '\r';
-            else if (esc == 't') ch = '\t';
-            else if (esc == 'b') ch = '\b';
-            else if (esc == 'f') ch = '\f';
-            if (len + 1 >= outSize) {
-                out[0] = '\0';
-                return false;
-            }
-            out[len++] = ch;
-            ++p;
+            p += width;
             continue;
         }
-        if (len + 1 >= outSize) {
-            out[0] = '\0';
-            return false;
+        ++p;
+        if (!*p) return false;
+        char c = *p++;
+        if (c == 'u') {
+            uint16_t hi = 0;
+            if (!parseHex4(p, hi) || !hi || (hi >= 0xdc00 && hi <= 0xdfff)) return false;
+            p += 4;
+            uint32_t cp = hi;
+            if (hi >= 0xd800 && hi <= 0xdbff) {
+                uint16_t lo = 0;
+                if (p[0] != '\\' || p[1] != 'u' || !parseHex4(p + 2, lo) || lo < 0xdc00 || lo > 0xdfff) return false;
+                p += 6;
+                cp = 0x10000u + (static_cast<uint32_t>(hi - 0xd800u) << 10) + (lo - 0xdc00u);
+            }
+            if (out && !appendUtf8(out, capacity, n, cp)) return false;
+            continue;
         }
-        out[len++] = *p++;
+        switch (c) {
+            case 'b': c = '\b'; break;
+            case 'f': c = '\f'; break;
+            case 'n': c = '\n'; break;
+            case 'r': c = '\r'; break;
+            case 't': c = '\t'; break;
+            case '"': case '/': case '\\': break;
+            default: return false;
+        }
+        if (out) {
+            if (n + 1 >= capacity) return false;
+            out[n++] = c;
+        }
     }
-    if (*p != '"') {
-        out[0] = '\0';
-        return false;
-    }
-    out[len] = '\0';
+    if (*p != '"' || (out && n >= capacity)) return false;
+    if (out) out[n] = '\0';
+    ++p;
     return true;
+}
+
+} // namespace detail
+
+/// CDC commands are flat objects with ASCII field names and scalar values.
+/// Validate the full frame once before dispatch so malformed tails, repeated
+/// keys and embedded NULs cannot turn into a different operation.
+inline bool validCommand(const char* json) {
+    const char* p = detail::skipWs(json);
+    if (!p || *p != '{') return false;
+    const char* keys[16];
+    size_t count = 0;
+    do {
+        p = detail::skipWs(p + 1);
+        if (*p != '"' || count == 16) return false;
+        const char* begin = ++p;
+        while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+               (*p >= '0' && *p <= '9') || *p == '_') ++p;
+        const size_t len = static_cast<size_t>(p - begin);
+        if (!len || len > 32 || *p != '"') return false;
+        for (size_t i = 0; i < count; ++i) {
+            if (memcmp(keys[i], begin, len + 1) == 0) return false;
+        }
+        keys[count++] = begin;
+        p = detail::skipWs(p + 1);
+        if (*p != ':') return false;
+        p = detail::skipWs(p + 1);
+        if (*p == '"') {
+            if (!detail::readString(p)) return false;
+        } else if (!strncmp(p, "true", 4) || !strncmp(p, "null", 4)) p += 4;
+        else if (!strncmp(p, "false", 5)) p += 5;
+        else {
+            if (*p == '-') ++p;
+            if (*p == '0') ++p;
+            else if (*p >= '1' && *p <= '9') {
+                do { ++p; } while (*p >= '0' && *p <= '9');
+            } else return false;
+        }
+        p = detail::skipWs(p);
+    } while (*p == ',');
+    return *p == '}' && !*detail::skipWs(p + 1);
+}
+
+inline bool extractString(const char* json, const char* key, char* out, size_t outSize) {
+    if (!out || !outSize) return false;
+    const char* p = findKeyValue(json, key);
+    if (detail::readString(p, out, outSize) && detail::isJsonDelim(*p)) return true;
+    out[0] = '\0';
+    return false;
 }
 
 /// Extracts optional `"pass"` string; allows omitted or `null` (presentOut=false) and rejects non-string/non-null values.
@@ -274,6 +323,7 @@ inline bool extractOptionalPass(const char* json, char* out, size_t outSize, boo
 inline bool extractUInt(const char* json, const char* key, size_t& out) {
     const char* val = findKeyValue(json, key);
     if (!val || *val < '0' || *val > '9') return false;
+    if (*val == '0' && val[1] >= '0' && val[1] <= '9') return false;
     size_t acc = 0;
     while (*val >= '0' && *val <= '9') {
         const size_t d = static_cast<size_t>(*val - '0');
@@ -324,7 +374,7 @@ inline size_t decodeBase64(const char* b64, uint8_t* out, size_t maxOut) {
             out[written++] = static_cast<uint8_t>((buf >> bits) & 0xFFu);
         }
     }
-    if (bits == 6) return 0;
+    if (bits == 6 || (buf & ((1u << bits) - 1u))) return 0;
     if ((bits == 0 && padCount != 0) || (bits == 2 && padCount != 1) || (bits == 4 && padCount != 2)) {
         return 0;
     }

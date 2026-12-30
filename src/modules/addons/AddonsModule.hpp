@@ -18,6 +18,7 @@ public:
 
     const char* title() const override;
     bool wantsRawKeys() const override;
+    bool keepsAwake() const override { return vm_ && !vm_->hasError() && (vm_->keepAwake() || vm_->debug.paused); }
     bool statusChip(const ui::UiHost& host, char* out, size_t maxLen, uint16_t& outColor) const override;
     const ui::KeyHint* footerHints(size_t& outCount) const override;
 
@@ -25,6 +26,9 @@ public:
     static void prepareDebug(uint32_t session, uint16_t breakpoint);
     static void handleDebug(const char* line);
     static void requestAutoLaunch(const char* slug);
+    static bool isRunning(const char* slug);
+    static bool isPaused() { return s_activeVm_ && s_activeVm_->debug.paused; }
+    static void notifyFilesChanged() { s_filesChanged_ = true; }
 
 private:
     enum class View : uint8_t { List = 0, Inspect, Running };
@@ -56,6 +60,8 @@ private:
 
     AddonFile    files_[kMaxFiles]{};
     size_t       count_ = 0;
+    size_t       pageStart_ = 0;
+    size_t       total_ = 0;
     ui::ListView list_{};
     View         view_ = View::List;
 
@@ -73,7 +79,10 @@ private:
     uint32_t     backPressMs_ = 0;
     bool         fsReady_ = false;
     bool         confirmingSnap_ = false;
+    bool         pausedSnap_ = false;
+    bool         launchedFromUsb_ = false;
 
+    static inline bool s_filesChanged_ = false;
     static char        s_autoSlug[41];
     static vm::KraxVm* s_activeVm_;
     static uint32_t    s_pendingSession_;

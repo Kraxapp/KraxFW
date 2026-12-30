@@ -13,6 +13,8 @@ namespace krax {
 class QrToolModule final : public IModule {
 public:
     void onEnter(AppContext& ctx) override;
+    void onTick(AppContext& ctx, uint32_t nowMs) override;
+    void onExit(AppContext& ctx) override;
     ModuleResult onInput(AppContext& ctx, const KeyEvent& ev) override;
     void onRender(AppContext& ctx, ui::BandPainter& p) override;
 
@@ -35,6 +37,8 @@ private:
     };
 
     void loadWifiPreset(AppContext& ctx);
+    void hideWifi();
+    void selectPreset(AppContext& ctx, uint8_t preset);
     const char* activePayload() const;
     const char* presetTitle() const;
     void regenerate();
@@ -51,6 +55,7 @@ private:
     QrStatus qrStatus_ = QrStatus::Empty;
     bool editing_ = false;
     bool hasWifi_ = false;
+    uint32_t shownAt_ = 0;
 };
 
 static_assert(sizeof(QrToolModule) <= 4096, "QrToolModule must fit in 4 KB module arena");

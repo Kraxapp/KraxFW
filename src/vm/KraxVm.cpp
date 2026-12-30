@@ -1,11 +1,11 @@
 #include "KraxVm.hpp"
-#include "core/LittleFsMount.hpp"
+#include "KbcFile.hpp"
+#include "core/Utf8.hpp"
 #include "core/Logger.hpp"
 #include "core/MemoryStats.hpp"
 #include "ui/Components.hpp"
 #include "ui/Layout.hpp"
 #include <Arduino.h>
-#include <LittleFS.h>
 #include <esp_timer.h>
 #include <cmath>
 #include <cstdio>
@@ -61,15 +61,18 @@ void DisplayList::clear() {
     count = 0;
     textUsed = 0;
     qrValid = false;
+    overflow = false;
     qr = QRCode{};
 }
 
 uint16_t DisplayList::internText(const char* s) {
     if (!s) s = "";
     const size_t avail = kTextPoolBytes - textUsed;
-    if (avail == 0) return 0xFFFFu;
-
-    size_t len = strnlen(s, avail - 1u);
+    const size_t len = strlen(s);
+    if (len >= avail) {
+        overflow = true;
+        return 0xFFFFu;
+    }
     const uint16_t off = textUsed;
     memcpy(textPool + off, s, len);
     textPool[off + len] = '\0';
@@ -78,7 +81,10 @@ uint16_t DisplayList::internText(const char* s) {
 }
 
 bool DisplayList::push(const DrawCmd& cmd) {
-    if (count >= kMaxCmds) return false;
+    if (count >= kMaxCmds) {
+        overflow = true;
+        return false;
+    }
     cmds[count++] = cmd;
     return true;
 }
@@ -125,9 +131,9 @@ void KraxVm::unload(ui::UiHost* host) {
     } else if (host) {
         releaseAllHardware(*host);
     }
-    delete[] bin_;
-    bin_ = nullptr;
-    binSize_ = 0;
+    store_.reset();
+    bin_.reset();
+    clearVmLoad();
     strOffsets_ = nullptr;
     funcs_ = nullptr;
     strPool_ = nullptr;
@@ -144,50 +150,12 @@ void KraxVm::unload(ui::UiHost* host) {
 
 bool KraxVm::loadFromFile(const char* path, const char* slug) {
     unload(nullptr);
-    if (!path || !path[0]) {
-        setError("Bad path");
+    KbcFile file;
+    if (const char* reason = file.read(path)) {
+        setError(reason);
         return false;
     }
-    if (!ensureLittleFsMounted(true)) {
-        setError("FS error");
-        return false;
-    }
-    File f = LittleFS.open(path, FILE_READ);
-    if (!f || f.isDirectory()) {
-        if (f) f.close();
-        setError("Open failed");
-        return false;
-    }
-    const size_t sz = f.size();
-    if (sz < sizeof(KbcHeader) || sz > kKbcMaxFileSize) {
-        f.close();
-        setError(sz > kKbcMaxFileSize ? "Too large (>32K)" : "Truncated KBC");
-        return false;
-    }
-    uint8_t* buf = new (std::nothrow) uint8_t[sz];
-    if (!buf) {
-        f.close();
-        setError("Out of memory");
-        return false;
-    }
-    const size_t rd = f.read(buf, sz);
-    f.close();
-    if (rd != sz) {
-        delete[] buf;
-        setError("Read error");
-        return false;
-    }
-
-    bin_ = buf;
-    binSize_ = sz;
-    snprintf(slug_, sizeof(slug_), "%s", (slug && slug[0]) ? slug : "app");
-    if (!parseAndValidate()) {
-        delete[] bin_;
-        bin_ = nullptr;
-        binSize_ = 0;
-        return false;
-    }
-    return true;
+    return install(std::move(file.bytes), file.size, slug);
 }
 
 bool KraxVm::load(const uint8_t* bytes, size_t size, const char* slug) {
@@ -196,94 +164,29 @@ bool KraxVm::load(const uint8_t* bytes, size_t size, const char* slug) {
         setError("Bad size");
         return false;
     }
-    uint8_t* buf = new (std::nothrow) uint8_t[size];
-    if (!buf) {
+    std::unique_ptr<uint8_t[]> copy(new (std::nothrow) uint8_t[size]);
+    if (!copy) {
         setError("Out of memory");
         return false;
     }
-    memcpy(buf, bytes, size);
-    bin_ = buf;
-    binSize_ = size;
-    snprintf(slug_, sizeof(slug_), "%s", (slug && slug[0]) ? slug : "app");
-    if (!parseAndValidate()) {
-        delete[] bin_;
-        bin_ = nullptr;
-        binSize_ = 0;
-        return false;
-    }
-    return true;
+    memcpy(copy.get(), bytes, size);
+    return install(std::move(copy), size, slug);
 }
 
-bool KraxVm::parseAndValidate() {
+bool KraxVm::install(std::unique_ptr<uint8_t[]> bytes, size_t size, const char* slug) {
     error_[0] = '\0';
-    memcpy(&header_, bin_, sizeof(KbcHeader));
-
-    if (memcmp(header_.magic, kKbcMagic, 4) != 0 || header_.version != kKbcVersion) {
-        setError("Bad KBC header");
+    KbcLayout layout;
+    if (const char* reason = validateKbc(bytes.get(), size, layout)) {
+        setError(reason);
         return false;
     }
-    if (header_.globalCount > kKbcMaxGlobals) {
-        setError("Too many globals");
-        return false;
-    }
-    if (header_.funcCount == 0 || header_.funcCount > kKbcMaxFuncs) {
-        setError("Bad func count");
-        return false;
-    }
-
-    const size_t offStrTable = sizeof(KbcHeader);
-    const size_t offFuncs    = offStrTable + static_cast<size_t>(header_.strCount) * sizeof(uint16_t);
-    const size_t offStrPool  = offFuncs + static_cast<size_t>(header_.funcCount) * sizeof(KbcFuncDesc);
-    const size_t offCode     = offStrPool + static_cast<size_t>(header_.strPoolBytes);
-    const size_t totalBytes  = offCode + static_cast<size_t>(header_.codeBytes);
-
-    if (offFuncs < offStrTable || offStrPool < offFuncs || offCode < offStrPool ||
-        totalBytes < offCode || totalBytes > binSize_) {
-        setError("Corrupt KBC layout");
-        return false;
-    }
-
-    strOffsets_ = header_.strCount ? reinterpret_cast<const uint16_t*>(bin_ + offStrTable) : nullptr;
-    funcs_      = reinterpret_cast<const KbcFuncDesc*>(bin_ + offFuncs);
-    strPool_    = header_.strPoolBytes ? (bin_ + offStrPool) : nullptr;
-    code_       = header_.codeBytes ? (bin_ + offCode) : nullptr;
-
-    for (uint16_t i = 0; i < header_.strCount; ++i) {
-        const uint16_t off = strOffsets_[i];
-        if (off >= header_.strPoolBytes) {
-            setError("Bad string offset");
-            return false;
-        }
-        const uint8_t* p = strPool_ + off;
-        const size_t maxLen = static_cast<size_t>(header_.strPoolBytes) - off;
-        if (memchr(p, '\0', maxLen) == nullptr) {
-            setError("Unterminated str");
-            return false;
-        }
-    }
-
-    for (uint16_t i = 0; i < header_.funcCount; ++i) {
-        const KbcFuncDesc& fn = funcs_[i];
-        if (fn.nameStrIdx != kKbcInvalidFunc && fn.nameStrIdx >= header_.strCount) {
-            setError("Bad func name");
-            return false;
-        }
-        const uint32_t endPc = static_cast<uint32_t>(fn.entryPc) + static_cast<uint32_t>(fn.codeLen);
-        if (endPc > header_.codeBytes) {
-            setError("Bad func bounds");
-            return false;
-        }
-    }
-
-    auto validHook = [&](uint16_t idx) {
-        return idx == kKbcInvalidFunc || idx < header_.funcCount;
-    };
-    if (!validHook(header_.fnMount) || !validHook(header_.fnTick) ||
-        !validHook(header_.fnAction) || !validHook(header_.fnDraw) ||
-        !validHook(header_.fnUnmount) || !validHook(header_.initFn)) {
-        setError("Bad hook index");
-        return false;
-    }
+    bin_ = std::move(bytes);
+    snprintf(slug_, sizeof(slug_), "%s", (slug && slug[0]) ? slug : "app");
+    memcpy(&header_, bin_.get(), sizeof(header_));
+    strOffsets_ = reinterpret_cast<const uint16_t*>(bin_.get() + sizeof(header_));
+    funcs_ = reinterpret_cast<const KbcFuncDesc*>(bin_.get() + layout.functions);
+    strPool_ = bin_.get() + layout.strings;
+    code_ = bin_.get() + layout.code;
 
     for (auto& g : globals_) g = Value::nil();
     for (auto& s : stack_) s = Value::nil();
@@ -339,20 +242,26 @@ const ui::KeyHint* KraxVm::customFooterHints(size_t& outCount) const {
     return customFooterCount_ > 0 ? footerHints_ : nullptr;
 }
 
-void KraxVm::setCustomFooter(const char* k0, const char* l0,
+bool KraxVm::setCustomFooter(const char* k0, const char* l0,
                              const char* k1, const char* l1,
                              const char* k2, const char* l2, uint8_t count) {
     const char* ks[3] = {k0, k1, k2};
     const char* ls[3] = {l0, l1, l2};
+    bool changed = false;
     uint8_t n = 0;
     for (uint8_t i = 0; i < count && i < 3; ++i) {
         if (!ks[i] || !ls[i]) continue;
-        snprintf(footerKeys_[n], sizeof(footerKeys_[n]), "%s", ks[i]);
-        snprintf(footerLbls_[n], sizeof(footerLbls_[n]), "%s", ls[i]);
+        if (strcmp(footerKeys_[n], ks[i]) || strcmp(footerLbls_[n], ls[i])) {
+            changed = true;
+            utf8::copy(footerKeys_[n], sizeof(footerKeys_[n]), ks[i]);
+            utf8::copy(footerLbls_[n], sizeof(footerLbls_[n]), ls[i]);
+        }
         footerHints_[n] = {footerKeys_[n], footerLbls_[n]};
         ++n;
     }
+    changed |= customFooterCount_ != n;
     customFooterCount_ = n;
+    return changed;
 }
 
 // =============================================================================
@@ -409,11 +318,12 @@ void KraxVm::markLive(bool* liveStrs, bool* liveArrs) const {
     }
 }
 
-void KraxVm::compactDynStrings() {
+void KraxVm::compactDynStrings(uint8_t pinned) {
     bool liveStrs[kMaxDynStrs]{};
     bool liveArrs[kMaxArrays]{};
     markLive(liveStrs, liveArrs);
 
+    if (pinned < kMaxDynStrs) liveStrs[pinned] = true;
     uint8_t order[kMaxDynStrs]{};
     uint8_t count = 0;
     for (uint8_t s = 0; s < kMaxDynStrs; ++s) {
@@ -463,8 +373,8 @@ void KraxVm::gcArrays() {
 }
 
 Value KraxVm::allocDynStr(const char* s, size_t len) {
-    if (!s) s = "";
-    if (len > kDynStrPoolLen / 2u) len = kDynStrPoolLen / 2u;
+    if (!s) { s = ""; len = 0; }
+    if (len > kDynStrPoolLen / 2u) len = utf8::prefix(s, kDynStrPoolLen / 2u);
 
     auto findFreeSlot = [&]() -> int {
         for (uint8_t i = 0; i < kMaxDynStrs; ++i) {
@@ -475,7 +385,21 @@ Value KraxVm::allocDynStr(const char* s, size_t len) {
 
     int slot = findFreeSlot();
     if (slot < 0 || static_cast<size_t>(dynStrUsed_) + len + 1u > kDynStrPoolLen) {
-        compactDynStrings();
+        // str.sub may be copying a slice of the pool that is about to move.
+        // Pin the owning slot and rebase the source after compaction.
+        uint8_t pinned = 0xff;
+        size_t delta = 0;
+        const uintptr_t start = reinterpret_cast<uintptr_t>(s) - reinterpret_cast<uintptr_t>(dynStrPool_);
+        if (start < dynStrUsed_) {
+            for (uint8_t i = 0; i < kMaxDynStrs; ++i) {
+                if (dynStrOffsets_[i] <= start && (pinned == 0xff || dynStrOffsets_[i] > dynStrOffsets_[pinned])) {
+                    pinned = i;
+                }
+            }
+            if (pinned != 0xff) delta = start - dynStrOffsets_[pinned];
+        }
+        compactDynStrings(pinned);
+        if (pinned != 0xff) s = dynStrPool_ + dynStrOffsets_[pinned] + delta;
         slot = findFreeSlot();
     }
     if (slot < 0 || static_cast<size_t>(dynStrUsed_) + len + 1u > kDynStrPoolLen) {
@@ -532,7 +456,11 @@ Value KraxVm::allocArray(uint8_t initialLen) {
 int32_t KraxVm::asInt(const Value& v) {
     switch (v.type) {
         case Value::Int:   return v.i;
-        case Value::Float: return static_cast<int32_t>(v.f);
+        case Value::Float:
+            if (isnan(v.f)) return 0;
+            if (v.f >= 2147483648.0f) return INT32_MAX;
+            if (v.f <= -2147483648.0f) return INT32_MIN;
+            return static_cast<int32_t>(v.f);
         case Value::Bool:  return v.i ? 1 : 0;
         default:           return 0;
     }
@@ -579,7 +507,7 @@ void KraxVm::valueToStr(const Value& v, char* out, size_t maxLen) const {
             }
             break;
         case Value::StrRef:
-            snprintf(out, maxLen, "%s", resolveStr(v));
+            utf8::copy(out, maxLen, resolveStr(v));
             break;
         case Value::ArrRef:
             snprintf(out, maxLen, "[arr:%lu]", static_cast<unsigned long>(v.u));
@@ -728,14 +656,12 @@ void KraxVm::continueDebug(ui::UiHost& host) {
     debug.pauseTime += millis() - debug.pauseStart;
     debug.resume = debug.paused = false;
     const uint16_t root = frames_[0].funcIdx;
-    if (!execute(host, debug.pc, debug.gas, true) || debug.paused || stopRequested_) return;
-    if (root == header_.initFn && header_.fnMount != kKbcInvalidFunc) {
-        if (!invokeHook(host, header_.fnMount, nullptr, 0) || debug.paused || stopRequested_) return;
+    execute(host, debug.pc, debug.gas, true);
+    if (!debug.paused && !hasError() && !stopRequested_ &&
+        root == header_.initFn && header_.fnMount != kKbcInvalidFunc) {
+        invokeHook(host, header_.fnMount, nullptr, 0);
     }
-    if (root != header_.fnDraw && root != header_.fnUnmount) {
-        runDrawHook(host);
-        dirty_ = true;
-    }
+    completeFrame(host, root != header_.fnDraw && root != header_.fnUnmount);
 }
 
 bool KraxVm::execute(ui::UiHost& host, uint16_t pc, uint32_t gas, bool resumed) {
@@ -923,9 +849,9 @@ bool KraxVm::execute(ui::UiHost& host, uint16_t pc, uint32_t gas, bool resumed) 
                     }
                 } else if (objVal.type == Value::StrRef) {
                     const char* s = resolveStr(objVal);
-                    const size_t len = strlen(s);
-                    if (idx >= 0 && static_cast<size_t>(idx) < len) {
-                        push(allocDynStr(&s[idx], 1));
+                    const size_t pos = idx >= 0 ? utf8::offset(s, idx) : 0;
+                    if (idx >= 0 && s[pos]) {
+                        push(allocDynStr(s + pos, utf8::width(s + pos)));
                     } else {
                         push(Value::nil());
                     }
@@ -961,7 +887,7 @@ bool KraxVm::execute(ui::UiHost& host, uint16_t pc, uint32_t gas, bool resumed) 
                 Value a;
                 if (!pop(a)) break;
                 if (a.type == Value::Float) push(Value::floating(-a.f));
-                else push(Value::integer(-asInt(a)));
+                else push(Value::integer(static_cast<int32_t>(0u - static_cast<uint32_t>(asInt(a)))));
                 break;
             }
             case KbcOp::Eq:
@@ -984,12 +910,10 @@ bool KraxVm::execute(ui::UiHost& host, uint16_t pc, uint32_t gas, bool resumed) 
             case KbcOp::Concat: {
                 Value b, a;
                 if (!pop(b) || !pop(a)) break;
-                char bufA[96]{};
-                char bufB[96]{};
-                valueToStr(a, bufA, sizeof(bufA));
-                valueToStr(b, bufB, sizeof(bufB));
                 char joined[192]{};
-                snprintf(joined, sizeof(joined), "%s%s", bufA, bufB);
+                valueToStr(a, joined, sizeof(joined));
+                const size_t used = strlen(joined);
+                valueToStr(b, joined + used, sizeof(joined) - used);
                 push(allocDynStr(joined));
                 break;
             }
@@ -1091,15 +1015,10 @@ bool KraxVm::execute(ui::UiHost& host, uint16_t pc, uint32_t gas, bool resumed) 
                     setError("Stack underflow");
                     break;
                 }
-                Value sysArgs[12]{};
-                const uint8_t copyN = sysArgc <= 12 ? sysArgc : 12;
+                // Arguments stay rooted and in place until the bridge returns.
                 const uint16_t argStart = static_cast<uint16_t>(sp_ - sysArgc);
-                for (uint8_t i = 0; i < copyN; ++i) {
-                    sysArgs[i] = stack_[argStart + i];
-                }
-                sp_ = argStart;
                 const uint16_t reqPerm = requiredPermForSyscall(sysId);
-                if (reqPerm == 0) {
+                if (reqPerm == 0 || !validSyscallArity(sysId, sysArgc)) {
                     setError("Bad syscall");
                     break;
                 }
@@ -1107,7 +1026,9 @@ bool KraxVm::execute(ui::UiHost& host, uint16_t pc, uint32_t gas, bool resumed) 
                     setError("Perm denied");
                     break;
                 }
-                const Value ret = dispatchSyscall(host, sysId, sysArgs, copyN);
+                const Value ret = dispatchSyscall(host, sysId, stack_ + argStart, sysArgc);
+                sp_ = argStart;
+                if (dl_.overflow) setError(dl_.count >= DisplayList::kMaxCmds ? "Draw limit (128)" : "Text limit (768 B)");
                 if (!stopRequested_ && !hasError()) {
                     push(ret);
                 }
@@ -1127,25 +1048,33 @@ bool KraxVm::execute(ui::UiHost& host, uint16_t pc, uint32_t gas, bool resumed) 
     return !hasError();
 }
 
-bool KraxVm::runDrawHook(ui::UiHost& host) {
-    if (header_.fnDraw == kKbcInvalidFunc || hasError() || stopRequested_) return false;
-    dl_.clear();
-    const KbcFuncDesc& fn = funcs_[header_.fnDraw];
-    Value args[2] = {Value::nil(), Value::nil()};
-    const uint8_t n = fn.argCount <= 2 ? fn.argCount : 2;
-    const bool ok = invokeHook(host, header_.fnDraw, args, n);
-    const uint32_t d = dl_.digest();
-    if (d != lastDlDigest_) {
-        lastDlDigest_ = d;
+// Publish a finished display list once per frame, including after a
+// breakpoint in draw(). Repeated frames with identical pixels stay off SPI.
+void KraxVm::completeFrame(ui::UiHost& host, bool draw) {
+    if (debug.paused) return;
+    if (draw && !hasError() && !stopRequested_ && header_.fnDraw != kKbcInvalidFunc) {
+        dl_.clear();
+        // invokeHook initializes all missing arguments to nil.
+        invokeHook(host, header_.fnDraw, nullptr, 0);
+    }
+    if (hasError() || stopRequested_) {
+        releaseAllHardware(host);
+        dirty_ = true;
+        return;
+    }
+    if (debug.paused) return;
+    const uint32_t digest = dl_.digest();
+    if (digest != lastDlDigest_) {
+        lastDlDigest_ = digest;
         dirty_ = true;
     }
-    return ok;
 }
 
 bool KraxVm::mount(ui::UiHost& host, const char* slug) {
     if (!bin_) return false;
     if (slug && slug[0]) snprintf(slug_, sizeof(slug_), "%s", slug);
     mounted_ = true;
+    recordVmLoad(true, 0, 0, 0, 0);
     dirty_ = true;
 
     if (header_.initFn != kKbcInvalidFunc) {
@@ -1164,20 +1093,15 @@ bool KraxVm::mount(ui::UiHost& host, const char* slug) {
         }
     }
     if (debug.paused) return true;
-    if (!stopRequested_ && !hasError() && header_.fnDraw != kKbcInvalidFunc) {
-        runDrawHook(host);
-    } else {
-        lastDlDigest_ = dl_.digest();
-    }
-    if (hasError() || stopRequested_) {
-        releaseAllHardware(host);
-    }
+    completeFrame(host);
     return !hasError();
 }
 
 void KraxVm::tick(ui::UiHost& host, uint32_t nowMs) {
     if (!mounted_ || hasError() || stopRequested_) return;
     if (debug.paused) { continueDebug(host); return; }
+    nowMs -= debug.pauseTime;
+    lastGasUsed_ = 0;
     const int64_t t0 = esp_timer_get_time();
     if (header_.fnTick != kKbcInvalidFunc) {
         const KbcFuncDesc& fn = funcs_[header_.fnTick];
@@ -1194,26 +1118,18 @@ void KraxVm::tick(ui::UiHost& host, uint32_t nowMs) {
         invokeHook(host, header_.fnTick, args, argc);
     }
     if (debug.paused) return;
-    if (!hasError() && !stopRequested_ && header_.fnDraw != kKbcInvalidFunc) {
-        runDrawHook(host);
-    } else if (header_.fnDraw == kKbcInvalidFunc) {
-        const uint32_t d = dl_.digest();
-        if (d != lastDlDigest_) {
-            lastDlDigest_ = d;
-            dirty_ = true;
-        }
-    }
+    const uint32_t tickGas = lastGasUsed_;
+    completeFrame(host);
+    if (debug.paused) return;
+    if (tickGas > lastGasUsed_) lastGasUsed_ = tickGas;
     const int64_t t1 = esp_timer_get_time();
     lastFrameUs_ = t1 > t0 ? static_cast<uint32_t>(t1 - t0) : 0;
     const uint32_t gasPct = (lastGasUsed_ * 100u) / kGasLimit;
-    const uint32_t timePct = (lastFrameUs_ * 100u) / 33000u; // 33 ms tick budget
+    const uint32_t timePct = lastFrameUs_ / 330u; // 33 ms tick budget
     const uint8_t rawLoad = static_cast<uint8_t>((gasPct > timePct ? gasPct : timePct) > 100u
         ? 100u : (gasPct > timePct ? gasPct : timePct));
     vmLoadPct_ = static_cast<uint8_t>((vmLoadPct_ * 2u + rawLoad) / 3u);
     recordVmLoad(true, lastGasUsed_, peakGas_, lastFrameUs_, vmLoadPct_);
-    if (hasError() || stopRequested_) {
-        releaseAllHardware(host);
-    }
 }
 
 void KraxVm::dispatchAction(ui::UiHost& host, const ui::InputAction& action) {
@@ -1245,19 +1161,7 @@ void KraxVm::dispatchAction(ui::UiHost& host, const ui::InputAction& action) {
         invokeHook(host, header_.fnAction, args, argc);
     }
 
-    if (debug.paused) return;
-    if (!hasError() && !stopRequested_ && header_.fnDraw != kKbcInvalidFunc) {
-        runDrawHook(host);
-    } else if (header_.fnDraw == kKbcInvalidFunc) {
-        const uint32_t d = dl_.digest();
-        if (d != lastDlDigest_) {
-            lastDlDigest_ = d;
-            dirty_ = true;
-        }
-    }
-    if (hasError() || stopRequested_) {
-        releaseAllHardware(host);
-    }
+    completeFrame(host);
 }
 
 void KraxVm::unmount(ui::UiHost& host) {
@@ -1266,6 +1170,9 @@ void KraxVm::unmount(ui::UiHost& host) {
         return;
     }
     if (!hasError() && header_.fnUnmount != kKbcInvalidFunc) {
+        // A cooperative stop ends the current hook but must still let the
+        // add-on finish its normal unmount cleanup within the gas limit.
+        stopRequested_ = false;
         const KbcFuncDesc& fn = funcs_[header_.fnUnmount];
         Value arg = Value::nil();
         invokeHook(host, header_.fnUnmount, &arg, fn.argCount > 0 ? 1 : 0);
@@ -1285,12 +1192,12 @@ void KraxVm::renderDisplayList(const ui::UiHost& host, ui::BandPainter& p) const
 
     if (hasError()) {
         ui::drawCard(p, t, panel);
-        p.drawTextMidCentered("VM Stopped", panel.midX(), static_cast<int16_t>(panel.midY() - 12),
-                              t.danger, ui::FontRole::Title);
-        p.drawTextMidCentered(error_, panel.midX(), static_cast<int16_t>(panel.midY() + 6),
-                              t.textPrimary, ui::FontRole::Mono);
-        p.drawTextMidCentered("Press Esc / G0", panel.midX(), static_cast<int16_t>(panel.midY() + 24),
-                              t.textDim, ui::FontRole::Micro);
+        p.drawTextMidLeft("Add-on stopped", panel.x + 12, panel.y + 19, t.danger, ui::FontRole::Heading);
+        p.drawTextEllipsized(error_, panel.x + 12, panel.y + 43, panel.w - 24, t.textPrimary, ui::FontRole::Body);
+        char detail[40];
+        snprintf(detail, sizeof(detail), "PC %u   ·   %lu instructions", debug.pc, static_cast<unsigned long>(lastGasUsed_));
+        p.drawTextMidLeft(detail, panel.x + 12, panel.y + 60, t.textSecondary, ui::FontRole::Mono);
+        p.drawTextMidLeft("Check this step in the debugger", panel.x + 12, panel.y + 81, t.textDim, ui::FontRole::Micro);
         return;
     }
 

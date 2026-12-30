@@ -8,6 +8,7 @@ namespace krax {
 bool Hal::begin(AppConfig& outConfig) {
     // 1. Load persisted configuration before lighting up the screen
     const auto cfgRes = settings.load();
+    settingsLoadError = cfgRes.err;
     outConfig = cfgRes.value;
     outConfig.sanitize();
 

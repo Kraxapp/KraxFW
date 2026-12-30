@@ -1,0 +1,84 @@
+#include "BootHealth.hpp"
+#include "Logger.hpp"
+#include "Hex.hpp"
+#include <esp_ota_ops.h>
+#include <esp_system.h>
+
+// Override the Arduino core's weak C hook. Its default confirms a pending
+// image in initArduino(), before setup() or any driver has run.
+extern "C" bool verifyRollbackLater() { return true; }
+
+namespace krax {
+namespace {
+BootHealth health;
+
+const char* reasonLabel(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_POWERON: return "power-on";
+        case ESP_RST_EXT: return "external";
+        case ESP_RST_SW: return "software";
+        case ESP_RST_PANIC: return "panic";
+        case ESP_RST_INT_WDT: return "interrupt WDT";
+        case ESP_RST_TASK_WDT: return "task WDT";
+        case ESP_RST_WDT: return "watchdog";
+        case ESP_RST_DEEPSLEEP: return "deep sleep";
+        case ESP_RST_BROWNOUT: return "brownout";
+        case ESP_RST_SDIO: return "SDIO";
+        default: return "unknown";
+    }
+}
+
+void readImageState(const esp_partition_t* running) {
+    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+    health.imageState = "untracked";
+    health.pending = false;
+    if (!running || esp_ota_get_state_partition(running, &state) != ESP_OK) return;
+    switch (state) {
+        case ESP_OTA_IMG_PENDING_VERIFY:
+            health.imageState = "pending";
+            health.pending = true;
+            break;
+        case ESP_OTA_IMG_NEW: health.imageState = "new"; break;
+        case ESP_OTA_IMG_VALID: health.imageState = "valid"; break;
+        case ESP_OTA_IMG_INVALID: health.imageState = "invalid"; break;
+        case ESP_OTA_IMG_ABORTED: health.imageState = "aborted"; break;
+        default: break; // First installation via a serial flasher.
+    }
+}
+} // namespace
+
+const BootHealth& bootHealth() { return health; }
+
+bool finishStartup(bool kernelReady) {
+    const auto* running = esp_ota_get_running_partition();
+    const auto* boot = esp_ota_get_boot_partition();
+    const auto* next = esp_ota_get_next_update_partition(nullptr);
+    const auto* invalid = esp_ota_get_last_invalid_partition();
+    health.runningSlot = running ? running->label : "";
+    health.bootSlot = boot ? boot->label : "";
+    health.lastInvalidSlot = invalid ? invalid->label : "";
+    health.updateCapacity = next ? next->size : 0;
+    // The SDK's formatted log helper returns only 16 hex characters on
+    // this target. The image descriptor contains all 32 digest bytes.
+    if (const auto* app = esp_ota_get_app_description()) formatHex(app->app_elf_sha256, health.elfSha256);
+    health.resetReason = reasonLabel(esp_reset_reason());
+    readImageState(running);
+    if (health.pending) {
+        if (!kernelReady) {
+            // The IDF checks for a bootable fallback before invalidating us.
+            const auto err = esp_ota_mark_app_invalid_rollback_and_reboot();
+            KRAX_LOGE("BOOT", "No fallback (%d)", static_cast<int>(err));
+            return false;
+        }
+        const auto err = esp_ota_mark_app_valid_cancel_rollback();
+        if (err != ESP_OK) {
+            KRAX_LOGE("BOOT", "OTA confirmation failed (%d)", static_cast<int>(err));
+            return false;
+        }
+        readImageState(running);
+    }
+    health.ready = kernelReady && running && !health.pending;
+    KRAX_LOGI("BOOT", "Running %s (%s), reset %s", health.runningSlot, health.imageState, health.resetReason);
+    return health.ready;
+}
+} // namespace krax

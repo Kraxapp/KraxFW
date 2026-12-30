@@ -1,5 +1,6 @@
 #include "SystemInfoModule.hpp"
 #include "BoardConfig.hpp"
+#include "core/BootHealth.hpp"
 #include "ui/Layout.hpp"
 #include <cstdio>
 
@@ -13,7 +14,7 @@ void SystemInfoModule::onEnter(AppContext& ctx) {
 }
 
 void SystemInfoModule::onTick(AppContext& ctx, uint32_t nowMs) {
-    if ((nowMs - lastRefreshMs_) >= 1000u) {
+    if (tab_ < 3 && (nowMs - lastRefreshMs_) >= 1000u) {
         lastRefreshMs_ = nowMs;
         snap_ = captureMemorySnapshot();
         ctx.requestDirty(Dirty::Content);
@@ -24,7 +25,7 @@ ModuleResult SystemInfoModule::onInput(AppContext& ctx, const KeyEvent& ev) {
     if (ev.isBack()) return ModuleResult::Exit;
     if (!ev.isPressOrRepeat()) return ModuleResult::Stay;
 
-    if (ev.code == KeyCode::Char && ev.ch >= '1' && ev.ch <= '3') {
+    if (ev.code == KeyCode::Char && ev.ch >= '1' && ev.ch < '1' + kTabCount) {
         const uint8_t next = static_cast<uint8_t>(ev.ch - '1');
         if (next != tab_) {
             tab_ = next;
@@ -47,10 +48,10 @@ void SystemInfoModule::onRender(AppContext& ctx, ui::BandPainter& p) {
     const auto& t = ctx.getTheme(ctx.config);
     const auto& hw = ctx.hal.probes;
 
-    static constexpr const char* kTabs[kTabCount] = {"1 Core", "2 Memory", "3 Hardware"};
+    static constexpr const char* kTabs[kTabCount] = {"1 Core", "2 RAM", "3 HW", "4 Boot"};
     if (p.intersects(20, 19)) {
         for (uint8_t i = 0; i < kTabCount; ++i) {
-            const ui::Rect tab{static_cast<int16_t>(6 + i * 77), 20, 74, 19};
+            const ui::Rect tab{static_cast<int16_t>(6 + i * 58), 20, 54, 19};
             const bool active = i == tab_;
             p.fillRoundRect(tab, 6, active ? t.accent : t.surface);
             p.drawTextMidCentered(kTabs[i], tab.midX(), tab.midY(),
@@ -102,7 +103,7 @@ void SystemInfoModule::onRender(AppContext& ctx, ui::BandPainter& p) {
         snprintf(val, sizeof(val), "%luK / %luK",
                  static_cast<unsigned long>(snap_.sketchUsed / 1024u),
                  static_cast<unsigned long>(appCap / 1024u));
-        ui::drawKeyValueRow(p, t, card.x + 11, card.y + 34, card.w - 22, "App0", val, t.accentBright);
+        ui::drawKeyValueRow(p, t, card.x + 11, card.y + 34, card.w - 22, "App slot", val, t.accentBright);
         ui::drawProgressBar(p, t, {static_cast<int16_t>(card.x + 11), static_cast<int16_t>(card.y + 43),
                                    static_cast<int16_t>(card.w - 22), 4}, appPct, t.accentBright);
 
@@ -113,10 +114,24 @@ void SystemInfoModule::onRender(AppContext& ctx, ui::BandPainter& p) {
         return;
     }
 
-    // Tab 2: Hardware probe status rows
-    snprintf(val, sizeof(val), hw.tca8418 ? "OK · 0x34" : "MISSING");
+    if (tab_ == 3) {
+        const auto& boot = bootHealth();
+        const auto row = [&](int16_t y, const char* key, const char* value, uint16_t color) {
+            ui::drawKeyValueRow(p, t, card.x + 10, card.y + y, card.w - 20, key, value, color);
+        };
+        snprintf(val, sizeof(val), "%s / %s", boot.runningSlot, boot.bootSlot);
+        row(11, "Now / next", val, t.accentBright);
+        row(28, "OTA image", boot.imageState, boot.ready ? t.ok : t.warn);
+        row(45, "Last reset", boot.resetReason, t.textPrimary);
+        row(62, "Last invalid", *boot.lastInvalidSlot ? boot.lastInvalidSlot : "None", t.textSecondary);
+        return;
+    }
+
+    // Hardware probes
+    const bool keyboard = ctx.hal.keyboard.isReady();
+    snprintf(val, sizeof(val), keyboard ? "OK · 0x34" : "RETRYING");
     ui::drawKeyValueRow(p, t, card.x + 11, card.y + 15, card.w - 22, "TCA8418 KB", val,
-                        hw.tca8418 ? t.ok : t.danger);
+                        keyboard ? t.ok : t.warn);
 
     snprintf(val, sizeof(val), hw.bmi270 ? "OK · ID %02X" : "MISSING", hw.bmi270ChipId);
     ui::drawKeyValueRow(p, t, card.x + 11, card.y + 32, card.w - 22, "BMI270 IMU", val,
@@ -132,7 +147,7 @@ void SystemInfoModule::onRender(AppContext& ctx, ui::BandPainter& p) {
 }
 
 const ui::KeyHint* SystemInfoModule::footerHints(size_t& outCount) const {
-    static constexpr ui::KeyHint kHints[] = {{"1-3", "Tab"}, {"Tab", "Next"}, {"Esc", "Back"}};
+    static constexpr ui::KeyHint kHints[] = {{"1-4", "Tab"}, {"Tab", "Next"}, {"Esc", "Back"}};
     outCount = 3;
     return kHints;
 }

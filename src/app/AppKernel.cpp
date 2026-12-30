@@ -1,6 +1,8 @@
 #include "AppKernel.hpp"
+#include "SystemOverlays.hpp"
 #include "BoardConfig.hpp"
 #include "core/Logger.hpp"
+#include "core/Utf8.hpp"
 #include "core/MemoryStats.hpp"
 #include "modules/ModuleRegistry.hpp"
 #include "ui/Layout.hpp"
@@ -46,7 +48,7 @@ AppKernel::AppKernel()
       } {}
 
 const ui::Theme& AppKernel::theme() const {
-    return ui::themeByIndex(config_.themeIndex);
+    return ui::themeByIndex(themePreview_ < ui::kThemeCount ? themePreview_ : config_.themeIndex);
 }
 
 uint32_t AppKernel::nowMs() const {
@@ -66,7 +68,13 @@ void AppKernel::openModule(const char* moduleId) {
     snprintf(pendingModuleId_, sizeof(pendingModuleId_), "%s", moduleId);
 }
 
+void AppKernel::previewTheme(uint8_t themeIndex) {
+    themePreview_ = themeIndex;
+    dirty_ = Dirty::All;
+}
+
 void AppKernel::applyTheme(uint8_t themeIndex) {
+    themePreview_ = 0xff;
     config_.themeIndex = themeIndex < ui::kThemeCount ? themeIndex : 0;
     dirty_ = Dirty::All;
 }
@@ -76,8 +84,7 @@ void AppKernel::applyBrightness(uint8_t pct) {
 }
 
 void AppKernel::markConfigDirty() {
-    configDirty_ = true;
-    configSaveDueMs_ = millis() + 1500u;
+    configSave_.schedule(millis());
 }
 
 void AppKernel::openTextEditor(const ui::TextEditorRequest& req) {
@@ -121,48 +128,34 @@ void AppKernel::dirtyCallback(uint8_t flags) {
 }
 
 void AppKernel::applyThemeCallback(uint8_t idx) {
-    if (!s_instance_) return;
-    s_instance_->config_.themeIndex = idx < ui::kThemeCount ? idx : 0;
-    s_instance_->dirty_ = Dirty::All;
+    if (s_instance_) s_instance_->applyTheme(idx);
 }
 
 void AppKernel::applyBrightnessCallback(uint8_t pct) {
-    if (!s_instance_) return;
-    s_instance_->hal_.display.setBrightness(pct);
+    if (s_instance_) s_instance_->applyBrightness(pct);
 }
 
 void AppKernel::markConfigDirtyCallback() {
-    if (!s_instance_) return;
-    s_instance_->configDirty_ = true;
-    s_instance_->configSaveDueMs_ = millis() + 1500u;
+    if (s_instance_) s_instance_->markConfigDirty();
 }
 
 void AppKernel::openModuleCallback(const char* moduleId) {
-    if (!s_instance_ || !moduleId || !moduleId[0]) return;
-    snprintf(s_instance_->pendingModuleId_, sizeof(s_instance_->pendingModuleId_), "%s", moduleId);
+    if (s_instance_) s_instance_->openModule(moduleId);
 }
 
 void AppKernel::processPendingModule() {
     if (pendingModuleId_[0] == '\0') return;
-    if (deepSleeping_) {
-        deepSleeping_ = false;
-        setCpuFrequencyMhz(240);
-        if (WiFi.getMode() != WIFI_OFF) {
-            WiFi.setSleep(false);
-        }
-        hal_.display.wakeup();
-        dirty_ = Dirty::All;
-    }
-    if (hal_.display.isDimmed()) {
-        hal_.display.setDimmed(false);
-    }
-    lastActivityMs_ = millis();
-
+    wakeDisplay();
+    shortcuts_ = false;
     char targetId[sizeof(pendingModuleId_)]{};
     snprintf(targetId, sizeof(targetId), "%s", pendingModuleId_);
     pendingModuleId_[0] = '\0';
     const size_t regIdx = ModuleRegistry::findById(targetId);
     if (regIdx < ModuleRegistry::totalCount()) {
+        // A running add-on is replaced by AddonsModule::onTick. Re-entering
+        // the same screen would leave a duplicate in the Back history.
+        if (const auto* top = nav_.top(); top && top->kind == ScreenKind::Module &&
+            activeModuleIdx_ == regIdx && ModuleRegistry::active()) return;
         launchModule(regIdx);
     } else {
         showToastInternal("Module missing", ToastTone::Err);
@@ -170,21 +163,20 @@ void AppKernel::processPendingModule() {
 }
 
 void AppKernel::flushPendingConfig(bool notify) {
-    if (!configDirty_) return;
-    configDirty_ = false;
-    const Error err = hal_.settings.save(config_);
-    if (notify) {
-        if (err == Error::None) {
-            showToastInternal("Saved", ToastTone::Ok);
-        } else {
-            showToastInternal("Save failed", ToastTone::Err);
-        }
+    if (!configSave_.pending()) return;
+    const bool retrying = configSave_.failed();
+    const Error err = services_.settings.save();
+    configSave_.complete(millis(), err == Error::None);
+    if (err == Error::None) {
+        if (notify || retrying) showToastInternal("Saved", ToastTone::Ok);
+    } else if (!retrying) {
+        showToastInternal(err == Error::NoSpace ? "Storage full - retrying" : "Save failed - retrying", ToastTone::Err);
     }
 }
 
 void AppKernel::showToastInternal(const char* msg, ToastTone tone) {
     if (!msg) return;
-    snprintf(toastText_, sizeof(toastText_), "%s", msg);
+    utf8::copy(toastText_, sizeof(toastText_), msg);
     toastTone_ = tone;
     toastPulse_.start(millis());
     toastUntilMs_ = toastPulse_.started + 1400u;
@@ -209,20 +201,18 @@ bool AppKernel::begin() {
     nav_.push({ScreenKind::Home, 0, 0});
 
     lastActivityMs_ = millis();
-    bootMs_ = lastActivityMs_;
     lastUsbPollMs_ = lastActivityMs_;
     lastHudTickMs_ = lastActivityMs_;
     lastRailTickMs_ = lastActivityMs_;
     prevUsbMounted_ = hal_.hid.isUsbMounted();
     prevBtConnected_ = hal_.hid.isBleConnected();
-    userInteracted_ = false;
-    bootAutoOpened_ = false;
     navPulse_.start(millis());
     dirty_ = Dirty::All;
 
-    // Always boot to Home cleanly; press R anytime for USB Remote or W for WiFi setup.
-    if (prevUsbMounted_) {
-        showToastInternal("USB ready · R = Remote", ToastTone::Info);
+    if (hal_.settingsLoadError != Error::None) {
+        showToastInternal("Settings unavailable - defaults", ToastTone::Warn);
+    } else if (prevUsbMounted_) {
+        showToastInternal("USB ready · H for shortcuts", ToastTone::Info);
     }
 
     const auto mem = captureMemorySnapshot();
@@ -305,6 +295,7 @@ void AppKernel::launchModule(size_t regIdx) {
 }
 
 void AppKernel::exitActiveModule() {
+    themePreview_ = 0xff;
     flushPendingConfig(false);
     textEditor_.close();
     clearConfirm();
@@ -370,59 +361,93 @@ void AppKernel::popNavigation() {
     dirty_ = Dirty::All;
 }
 
-void AppKernel::handleEvent(const KeyEvent& rawEv) {
+void AppKernel::wakeDisplay() {
     lastActivityMs_ = millis();
-    userInteracted_ = true;
-
-    // Wake from deep idle power-save mode on any keypress (consume wake key safely)
     if (deepSleeping_) {
         deepSleeping_ = false;
         setCpuFrequencyMhz(240);
-        if (WiFi.getMode() != WIFI_OFF) {
-            WiFi.setSleep(false);
-        }
+        if (WiFi.getMode() != WIFI_OFF) WiFi.setSleep(false);
         hal_.display.wakeup();
         dirty_ = Dirty::All;
+    }
+    if (hal_.display.isDimmed()) hal_.display.setDimmed(false);
+}
+
+bool AppKernel::handleMenuKey(const KeyEvent& ev, bool home) {
+    if (ev.type != KeyEventType::Press) return shortcuts_;
+    if (shortcuts_ && (ev.isBack() || ev.isSelect())) {
+        shortcuts_ = false;
+        dirty_ = Dirty::All;
+        return true;
+    }
+    if (shortcuts_ && !home && ev.code == KeyCode::Tab) {
+        shortcuts_ = false;
+        dirty_ = Dirty::All;
+        return false;
+    }
+    if (ev.code != KeyCode::Char) return shortcuts_;
+    const char key = ev.ch >= 'A' && ev.ch <= 'Z' ? ev.ch + ('a' - 'A') : ev.ch;
+    if (key == 'h' || key == '?') {
+        shortcuts_ = !shortcuts_;
+        toastText_[0] = 0;
+        dirty_ = Dirty::All;
+        return true;
+    }
+    if (shortcuts_ && key >= '1' && key <= '6') {
+        shortcuts_ = false;
+        dirty_ = Dirty::All;
+        return false;
+    }
+    const char* id = nullptr;
+    switch (key) {
+        case 'a': id = "addons.list"; break;
+        case 's': id = "sys.settings"; break;
+        case 'i': id = "sys.info"; break;
+        case 'b': id = "sys.power"; break;
+        case 'w': id = "krax.wifi"; break;
+        case 'r':
+            if (!hal_.hid.isUsbMounted() && !hal_.hid.isBleConnected()) {
+                showToastInternal("Connect USB or Bluetooth", ToastTone::Info);
+                return true;
+            }
+            hal_.hid.setActiveTransport(hal_.hid.isBleConnected() ? HidTransport::Ble : HidTransport::Usb);
+            id = "remote.hid";
+            break;
+        case 'v':
+            if (!home) return shortcuts_;
+            shortcuts_ = false;
+            config_.homeStyle = static_cast<uint8_t>((config_.homeStyle + 1u) % AppConfig::kHomeStyleCount);
+            home_.setStyle(config_.homeStyle);
+            markConfigDirty();
+            showToastInternal(HomeModel::kStyleNames[config_.homeStyle], ToastTone::Info);
+            dirty_ = Dirty::All;
+            return true;
+        default: return shortcuts_;
+    }
+    shortcuts_ = false;
+    openModule(id);
+    processPendingModule();
+    return true;
+}
+
+void AppKernel::handleEvent(const KeyEvent& rawEv) {
+    const bool wasSleeping = deepSleeping_;
+    if (rawEv.isPressOrRepeat()) wakeDisplay();
+    if (wasSleeping) return;
+    if (usbProvisioner_.isOtaActive()) {
+        if (rawEv.isBack()) {
+            usbProvisioner_.cancelTransfer();
+            showToastInternal("Update cancelled", ToastTone::Info);
+            dirty_ = Dirty::All;
+        }
         return;
     }
-
-    // Wake immediately from dimmer on any key without swallowing input
-    if (hal_.display.isDimmed()) {
-        hal_.display.setDimmed(false);
-    }
-
     const auto* top = nav_.top();
     if (!top) return;
+    if (top->kind != ScreenKind::Module && handleMenuKey(rawEv, top->kind == ScreenKind::Home)) return;
 
     if (top->kind == ScreenKind::Home) {
         const KeyEvent ev = translateLegendNav(rawEv, config_.keyLegendNav);
-        if (ev.type == KeyEventType::Press && ev.code == KeyCode::Char &&
-            (ev.ch == 'w' || ev.ch == 'W')) {
-            const size_t wifiIdx = ModuleRegistry::findById("krax.wifi");
-            if (wifiIdx < ModuleRegistry::totalCount()) {
-                launchModule(wifiIdx);
-            }
-            return;
-        }
-        if (ev.type == KeyEventType::Press && ev.code == KeyCode::Char &&
-            (ev.ch == 'r' || ev.ch == 'R') &&
-            (hal_.hid.isUsbMounted() || hal_.hid.isBleConnected())) {
-            const size_t remoteIdx = ModuleRegistry::findById("remote.hid");
-            if (remoteIdx < ModuleRegistry::totalCount()) {
-                hal_.hid.setActiveTransport(hal_.hid.isBleConnected() ? HidTransport::Ble : HidTransport::Usb);
-                launchModule(remoteIdx);
-            }
-            return;
-        }
-        if (ev.type == KeyEventType::Press && ev.code == KeyCode::Char &&
-            (ev.ch == 'v' || ev.ch == 'V')) {
-            config_.homeStyle = static_cast<uint8_t>((config_.homeStyle + 1u) % AppConfig::kHomeStyleCount);
-            home_.setStyle(config_.homeStyle);
-            markConfigDirtyCallback();
-            showToastInternal(HomeModel::kStyleNames[config_.homeStyle], ToastTone::Info);
-            dirty_ |= Dirty::Content | Dirty::Footer;
-            return;
-        }
         const bool wasExpanded = home_.expanded();
         const bool openCat = home_.handleInput(ev, lastActivityMs_);
         if (wasExpanded != home_.expanded()) dirty_ |= Dirty::Footer;
@@ -434,24 +459,6 @@ void AppKernel::handleEvent(const KeyEvent& rawEv) {
 
     if (top->kind == ScreenKind::Category) {
         const KeyEvent ev = translateLegendNav(rawEv, config_.keyLegendNav);
-        if (ev.type == KeyEventType::Press && ev.code == KeyCode::Char &&
-            (ev.ch == 'w' || ev.ch == 'W')) {
-            const size_t wifiIdx = ModuleRegistry::findById("krax.wifi");
-            if (wifiIdx < ModuleRegistry::totalCount()) {
-                launchModule(wifiIdx);
-            }
-            return;
-        }
-        if (ev.type == KeyEventType::Press && ev.code == KeyCode::Char &&
-            (ev.ch == 'r' || ev.ch == 'R') &&
-            (hal_.hid.isUsbMounted() || hal_.hid.isBleConnected())) {
-            const size_t remoteIdx = ModuleRegistry::findById("remote.hid");
-            if (remoteIdx < ModuleRegistry::totalCount()) {
-                hal_.hid.setActiveTransport(hal_.hid.isBleConnected() ? HidTransport::Ble : HidTransport::Usb);
-                launchModule(remoteIdx);
-            }
-            return;
-        }
         bool back = false;
         size_t launchIdx = ModuleRegistry::totalCount();
         if (categoryView_.handleInput(ev, back, launchIdx)) {
@@ -503,6 +510,16 @@ void AppKernel::handleEvent(const KeyEvent& rawEv) {
 }
 
 void AppKernel::updateIdleDimmer(uint32_t nowMs) {
+    if (usbProvisioner_.transferring()) {
+        wakeDisplay();
+        return;
+    }
+    if (auto* active = ModuleRegistry::active()) {
+        if (const auto* scr = active->asScreen(); scr && scr->keepsAwake()) {
+            wakeDisplay();
+            return;
+        }
+    }
     const uint32_t idleMs = nowMs - lastActivityMs_;
 
     // Stage 1: backlight dim after configured dimTimeoutSec
@@ -532,10 +549,22 @@ void AppKernel::updateIdleDimmer(uint32_t nowMs) {
 void AppKernel::renderDirty(uint32_t nowMs) {
     const auto* top = nav_.top();
     if (!top) return;
-    const bool homeDue = top->kind == ScreenKind::Home && home_.due(nowMs);
-    const bool rowDue = top->kind == ScreenKind::Category && categoryView_.advance(nowMs);
+    if (deepSleeping_) return;
+    const bool updating = usbProvisioner_.isOtaActive();
+    const bool overlay = updating || shortcuts_;
+    if (updating) {
+        const auto pct = usbProvisioner_.progress();
+        if (updateProgress_ == 0xff) dirty_ = Dirty::All;
+        else if (pct != updateProgress_) dirty_ |= Dirty::Content;
+        updateProgress_ = pct;
+    } else if (updateProgress_ != 0xff) {
+        updateProgress_ = 0xff;
+        dirty_ = Dirty::All;
+    }
+    const bool homeDue = !overlay && top->kind == ScreenKind::Home && home_.due(nowMs);
+    const bool rowDue = !overlay && top->kind == ScreenKind::Category && categoryView_.advance(nowMs);
     if (dirty_ == Dirty::None && !homeDue && !rowDue) return;
-    const auto& t = ui::themeByIndex(config_.themeIndex);
+    const auto& t = theme();
 
     const bool toastVisible = toastText_[0] != '\0' && static_cast<int32_t>(toastUntilMs_ - nowMs) > 0;
 
@@ -548,23 +577,16 @@ void AppKernel::renderDirty(uint32_t nowMs) {
         char ctxBuf[16]{};
         uint16_t ctxCol = t.accentBright;
 
-        if (top->kind == ScreenKind::Category) {
-            sb.category = categoryView_.category();
-            sb.title = categoryTitle(static_cast<Category>(top->index));
-            if (hal_.hid.isBleConnected()) {
-                sb.contextLabel = "BT";
-                sb.contextColor = t.ok;
-            } else if (hal_.hid.isUsbMounted()) {
-                sb.contextLabel = "USB";
-                sb.contextColor = t.ok;
-            } else if (services_.net.state() == NetState::WpsListening) {
-                sb.contextLabel = "WPS";
-                sb.contextColor = t.accentBright;
-            } else if (services_.net.isConnected()) {
-                sb.contextLabel = "WiFi";
-                sb.contextColor = t.ok;
+        if (overlay) {
+            sb.isHome = false;
+            sb.fwVersion = nullptr;
+            sb.title = updating ? "USB update" : "Keyboard shortcuts";
+            sb.module = updating ? ui::ModuleIcon::Chip : ui::ModuleIcon::Keycap;
+        } else if (top->kind != ScreenKind::Module) {
+            if (top->kind == ScreenKind::Category) {
+                sb.category = categoryView_.category();
+                sb.title = categoryTitle(static_cast<Category>(top->index));
             }
-        } else if (top->kind == ScreenKind::Home) {
             if (hal_.hid.isBleConnected()) {
                 sb.contextLabel = "BT";
                 sb.contextColor = t.ok;
@@ -611,7 +633,14 @@ void AppKernel::renderDirty(uint32_t nowMs) {
         });
     }
 
-    if (top->kind == ScreenKind::Home && (homeDue || (dirty_ & Dirty::Content) ||
+    if (overlay) {
+        if (dirty_ & Dirty::Content) {
+            canvas_.render(ui::Layout::kContent, t.bg, [&](ui::BandPainter& p) {
+                if (updating) ui::drawUpdatePanel(p, t, updateProgress_);
+                else ui::drawShortcutPanel(p, t, top->kind == ScreenKind::Home);
+            });
+        }
+    } else if (top->kind == ScreenKind::Home && (homeDue || (dirty_ & Dirty::Content) ||
                                           home_.style() != config_.homeStyle)) {
         const bool styleChanged = (home_.style() != config_.homeStyle);
         if (styleChanged) home_.setStyle(config_.homeStyle);
@@ -648,7 +677,15 @@ void AppKernel::renderDirty(uint32_t nowMs) {
     if (dirty_ & Dirty::Footer) {
         size_t hintCount = 0;
         const ui::KeyHint* hints = nullptr;
-        if (top->kind == ScreenKind::Home) {
+        if (updating) {
+            static constexpr ui::KeyHint cancel[] = {{"Esc", "Cancel update"}};
+            hints = cancel;
+            hintCount = 1;
+        } else if (shortcuts_) {
+            static constexpr ui::KeyHint help[] = {{"Key", "Launch"}, {"Esc", "Close"}};
+            hints = help;
+            hintCount = 2;
+        } else if (top->kind == ScreenKind::Home) {
             hints = home_.footerHints(hintCount);
         } else if (top->kind == ScreenKind::Category) {
             hints = categoryView_.footerHints(hintCount);
@@ -664,7 +701,7 @@ void AppKernel::renderDirty(uint32_t nowMs) {
 
         canvas_.render(ui::Layout::kFooter, t.bg, [&](ui::BandPainter& p) {
             ui::drawFooterHints(p, t, hints, hintCount,
-                                toastVisible ? toastText_ : nullptr, toastTone_,
+                                toastVisible && !updating ? toastText_ : nullptr, toastTone_,
                                 toastPulse_.frame, pressedKey_);
         });
     }
@@ -672,11 +709,16 @@ void AppKernel::renderDirty(uint32_t nowMs) {
     dirty_ = Dirty::None;
 }
 
-void AppKernel::tick() {
+void AppKernel::tick(bool pollUsb) {
     static int64_t s_prevTickUs = 0;
     const int64_t tickStartUs = esp_timer_get_time();
 
-    usbProvisioner_.poll(services_, &AppKernel::toastToneCallback, &AppKernel::openModuleCallback);
+    if (pollUsb) usbProvisioner_.poll(services_, &AppKernel::toastToneCallback, &AppKernel::openModuleCallback);
+    if (usbProvisioner_.isOtaActive() && updateProgress_ == 0xff) {
+        wakeDisplay();
+        clearConfirm();
+        flushPendingConfig(false);
+    }
     processPendingModule();
     hal_.keyboard.poll(millis());
 
@@ -715,7 +757,7 @@ void AppKernel::tick() {
     }
 
     // Debounced auto-save for settings changes
-    if (configDirty_ && static_cast<int32_t>(nowMs - configSaveDueMs_) >= 0) {
+    if (configSave_.due(nowMs)) {
         flushPendingConfig(true);
     }
 
@@ -730,7 +772,7 @@ void AppKernel::tick() {
             const auto* curTop = nav_.top();
             if (curTop && curTop->kind == ScreenKind::Home) dirty_ |= Dirty::Content;
             if (usbNow && curTop && curTop->kind != ScreenKind::Module) {
-                showToastInternal("USB ready · R = Remote", ToastTone::Ok);
+                showToastInternal("USB ready · H for shortcuts", ToastTone::Ok);
             }
         }
         if (btNow != prevBtConnected_) {
@@ -773,7 +815,7 @@ void AppKernel::tick() {
     }
 
     // Active module background tick + smooth 1px scan rail animation (~18 FPS on 1 strip)
-    if (const auto* top = nav_.top(); top && top->kind == ScreenKind::Module) {
+    if (const auto* top = nav_.top(); top && top->kind == ScreenKind::Module && !usbProvisioner_.isOtaActive()) {
         if (IModule* mod = ModuleRegistry::active()) {
             int8_t rail = -1;
             if (ui::Screen* scr = mod->asScreen()) {
@@ -798,8 +840,12 @@ void AppKernel::tick() {
         dirty_ |= Dirty::StatusBar;
     }
 
+    if (popRequested_) {
+        popRequested_ = false;
+        popNavigation();
+    }
     processPendingModule();
-    updateIdleDimmer(nowMs);
+    updateIdleDimmer(millis());
     // Sample after input dispatch so a newly started reveal cannot predate its timestamp.
     renderDirty(millis());
 
@@ -811,7 +857,7 @@ void AppKernel::tick() {
     s_prevTickUs = tickStartUs;
     recordLoopTick(busyUs, periodUs);
 
-    delay(deepSleeping_ ? 100 : 5);
+    delay(usbProvisioner_.transferring() ? 1 : deepSleeping_ ? 60 : 5);
 }
 
 } // namespace krax

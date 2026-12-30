@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/Config.hpp"
+#include "core/SettingsCodec.hpp"
 #include "core/Types.hpp"
 
 namespace krax {
@@ -11,6 +11,10 @@ public:
     Result<AppConfig> load();
     Error save(const AppConfig& cfg);
     Error resetDefaults(AppConfig& out);
+
+private:
+    settings::Record saved_{};
+    bool hasSaved_ = false;
 };
 
 } // namespace krax

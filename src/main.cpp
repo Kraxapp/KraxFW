@@ -1,5 +1,6 @@
 #include "app/AppKernel.hpp"
 #include "core/Logger.hpp"
+#include "core/BootHealth.hpp"
 #include <Arduino.h>
 
 // Reduce Arduino loopTask stack from 8 KB to 6 KB now that TLS/HTTPClient are gone
@@ -10,7 +11,8 @@ static krax::AppKernel g_kernel;
 static bool g_bootOk = false;
 
 void setup() {
-    Serial.setRxBufferSize(1024);
+    // A 1 KiB chunk takes 1,368 bytes after Base64, plus its JSON envelope.
+    Serial.setRxBufferSize(krax::UsbProvisioner::kLineBufSize + 64);
     Serial.enableReboot(false);
     Serial.begin(115200);
     // Wait briefly for USB-CDC host without stalling battery-only boot
@@ -20,8 +22,10 @@ void setup() {
     }
 
     g_bootOk = g_kernel.begin();
-    if (!g_bootOk) {
-        KRAX_LOGE("MAIN", "Kernel boot failed, halting loop");
+    if (g_bootOk) g_kernel.tick(false);
+    if (!krax::finishStartup(g_bootOk)) {
+        if (g_bootOk) g_kernel.toast("OTA not confirmed", krax::ToastTone::Err);
+        else KRAX_LOGE("MAIN", "Kernel boot failed, halting loop");
     }
 }
 

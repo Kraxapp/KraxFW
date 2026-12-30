@@ -96,12 +96,14 @@ void drawStatusBar(BandPainter& p, const Theme& t, const StatusBarModel& model) 
 
     if (model.contextLabel && model.contextLabel[0]) {
         const uint16_t dotCol = model.contextColor ? model.contextColor : t.accentBright;
-        const int16_t lw = p.textWidth(model.contextLabel, FontRole::Micro);
+        const int16_t rawWidth = p.textWidth(model.contextLabel, FontRole::Micro);
+        const int16_t limit = rx > 88 ? rx - 88 : 0;
+        const int16_t lw = rawWidth < limit ? rawWidth : limit;
         const int16_t pillW = static_cast<int16_t>(lw + 13);
         const int16_t pillX = static_cast<int16_t>(rx - pillW);
         p.fillRoundRect(pillX, static_cast<int16_t>(cy - 5), pillW, 11, 3, t.surface);
         p.fillCircle(static_cast<int16_t>(pillX + 4), cy, 2, dotCol);
-        p.drawTextMidLeft(model.contextLabel, static_cast<int16_t>(pillX + 9), cy,
+        p.drawTextEllipsized(model.contextLabel, static_cast<int16_t>(pillX + 9), cy, lw,
                           t.textPrimary, FontRole::Micro);
         rx = static_cast<int16_t>(pillX - 5);
     }
@@ -200,25 +202,39 @@ void drawFooterHints(BandPainter& p, const Theme& t, const KeyHint* hints, size_
         else if (!strcmp(h.key, "Esc") || !strcmp(h.key, "Fn+`")) slots[2] = &h;
     }
     if (!n) return;
-    int16_t widths[3]{};
-    int16_t available = Layout::kPanel.w - 6 * (n - 1);
+    int16_t widths[3]{}, caps[3]{};
+    const int16_t budget = Layout::kPanel.w - 6 * static_cast<int16_t>(n - 1);
+    int available = budget;
     for (size_t i = 0; i < n; ++i) {
-        widths[i] = p.textWidth(slots[i]->key, FontRole::Micro) + 9
-                  + p.textWidth(slots[i]->label, FontRole::Micro);
+        const auto& hint = *slots[i];
+        caps[i] = *hint.key ? p.textWidth(hint.key, FontRole::Micro) + 6 : 0;
+        widths[i] = caps[i] + (caps[i] ? 3 : 0) + p.textWidth(hint.label, FontRole::Micro);
         available -= widths[i];
     }
-    while (available < 0) {
-        size_t longest = 0;
-        for (size_t i = 1; i < n; ++i)
-            if (widths[i] > widths[longest]) longest = i;
-        --widths[longest];
-        ++available;
+    // Fit long labels by capping the widest ones equally. At most eight
+    // passes for this panel, independent of the add-on's string length.
+    if (available < 0) {
+        int lo = 0, hi = budget;
+        while (lo < hi) {
+            const int cap = (lo + hi + 1) / 2;
+            int used = 0;
+            for (size_t i = 0; i < n; ++i) used += widths[i] < cap ? widths[i] : cap;
+            if (used <= budget) lo = cap;
+            else hi = cap - 1;
+        }
+        available = budget;
+        for (size_t i = 0; i < n; ++i) {
+            if (widths[i] > lo) widths[i] = static_cast<int16_t>(lo);
+            available -= widths[i];
+        }
     }
     int16_t x = Layout::kPadX;
     for (size_t i = 0; i < n; ++i) {
         const auto& h = *slots[i];
-        const int16_t cap = p.textWidth(h.key, FontRole::Micro) + 6;
-        if (cap + 3 < widths[i]) {
+        const int16_t cap = caps[i];
+        if (!cap) {
+            p.drawTextEllipsized(h.label, x, cy, widths[i], t.textSecondary, FontRole::Micro);
+        } else if (cap + 3 < widths[i]) {
             const bool down = pressed && strstr(h.key, pressed);
             p.fillRoundRect(x, cy - 5, cap, 10, 3, down ? t.accent : t.surfaceHi);
             p.drawTextMidCentered(h.key, x + cap / 2, cy, down ? t.onAccent : t.accentBright, FontRole::Micro);
@@ -228,7 +244,7 @@ void drawFooterHints(BandPainter& p, const Theme& t, const KeyHint* hints, size_
             p.drawTextEllipsized(h.key, x, cy, widths[i], t.accentBright, FontRole::Micro);
         }
         x += widths[i] + 6;
-        if (n > 1) x += available / (n - 1);
+        if (n > 1) x += static_cast<int16_t>(available / static_cast<int>(n - 1));
     }
 }
 

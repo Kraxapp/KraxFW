@@ -26,7 +26,7 @@ private:
     ui::FormView form_{};
     ui::UiHost* host_ = nullptr; // Used briefly for dynamic footerHints signature compatibility
     bool themePicker_ = false;
-    uint8_t savedThemeIdx_ = 0;
+    uint8_t previewIdx_ = 0;
 };
 
 } // namespace krax

@@ -369,16 +369,11 @@ void HomeView::paint(ui::DirtyCanvas& canvas, const ui::Theme& t, uint32_t now, 
 }
 
 const ui::KeyHint* HomeView::footerHints(size_t& outCount) const {
-    static constexpr ui::KeyHint listHints[]    = {{"W", "WiFi"}, {"R", "Rem"}, {"V", "Style"}, {"Ent", "Open"}};
-    static constexpr ui::KeyHint gridHints[]    = {{"1-6", "Open"}, {"V", "Style"}, {"Esc", "List"}};
-    static constexpr ui::KeyHint eclipseHints[] = {{"↓", "List"}, {"V", "Style"}, {"Ent", "Open"}};
-    if (model_.style() == 0) {
-        if (model_.expanded()) { outCount = 3; return gridHints; }
-        outCount = 4;
-        return listHints;
-    }
-    if (model_.style() == 3 && !model_.expanded()) { outCount = 3; return eclipseHints; }
-    outCount = 4;
-    return listHints;
+    static constexpr ui::KeyHint list[] = {{"Ent", "Open"}, {"V", "Style"}, {"H", "Keys"}};
+    static constexpr ui::KeyHint grid[] = {{"1-6", "Open"}, {"Esc", "Close"}, {"H", "Keys"}};
+    static constexpr ui::KeyHint orbit[] = {{"↓", "List"}, {"Ent", "Open"}, {"H", "Keys"}};
+    outCount = 3;
+    if (model_.expanded()) return grid;
+    return model_.style() == 3 ? orbit : list;
 }
 } // namespace krax

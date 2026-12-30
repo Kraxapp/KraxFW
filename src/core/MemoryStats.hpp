@@ -27,7 +27,7 @@ struct LoadStats {
     uint32_t loopPeriodUs = 0;  // Average total tick period (us)
     bool vmActive = false;
     uint8_t vmLoadPct = 0;      // Max of VM gas % and frame-budget % (0..100)
-    uint32_t vmGasUsed = 0;     // Last hook gas used
+    uint32_t vmGasUsed = 0;     // Higher of tick and draw hook gas used
     uint32_t vmPeakGas = 0;     // Peak hook gas since addon launch
     uint32_t vmFrameUs = 0;     // Last VM tick/draw execution time (us)
 };

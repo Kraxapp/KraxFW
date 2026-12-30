@@ -23,10 +23,10 @@ public:
     void toggleLegendNav();
     void setLegendNav(bool on);
 
-    void resetDefaults();
+    Error resetDefaults();
     Error save();
-    void reboot();
-    void deepSleep();
+    Error reboot();
+    Error deepSleep();
 
 private:
     Hal& hal_;
