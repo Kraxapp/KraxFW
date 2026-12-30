@@ -71,6 +71,12 @@ public:
             }
         }
 
+        if (e.code == KeyCode::Tab && (e.mods & KeyMod::Shift)) {
+            if (style_ == 0 && expanded_) nav_.move(-1, 0);
+            else stepItem(-1);
+            syncScroll();
+            return false;
+        }
         const bool hasReveal = (style_ == 0 || style_ == 3);
         if (hasReveal && expanded_) {
             if (e.isBack() || (e.type == KeyEventType::Press && e.isUp() && selected() < (style_ == 0 ? 2 : 1))) {

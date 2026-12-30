@@ -19,18 +19,6 @@ namespace krax {
 
 AppKernel* AppKernel::s_instance_ = nullptr;
 
-static KeyEvent translateLegendNav(KeyEvent ev, bool allowLegend) {
-    if (!allowLegend || ev.code != KeyCode::Char) return ev;
-    switch (ev.ch) {
-        case ';': ev.code = KeyCode::Up;    break;
-        case '.': ev.code = KeyCode::Down;  break;
-        case ',': ev.code = KeyCode::Left;  break;
-        case '/': ev.code = KeyCode::Right; break;
-        default: break;
-    }
-    return ev;
-}
-
 AppKernel::AppKernel()
     : services_(hal_, config_),
       ctx_{
@@ -179,7 +167,7 @@ void AppKernel::showToastInternal(const char* msg, ToastTone tone) {
     utf8::copy(toastText_, sizeof(toastText_), msg);
     toastTone_ = tone;
     toastPulse_.start(millis());
-    toastUntilMs_ = toastPulse_.started + 1400u;
+    toastUntilMs_ = toastPulse_.started + 1800u;
     // In-place footer morph: never obscures content rows or requires content SPI redraw
     dirty_ |= Dirty::Footer;
 }
@@ -236,9 +224,6 @@ bool AppKernel::begin() {
 }
 
 void AppKernel::enterCategory(Category cat) {
-    if (auto* top = nav_.top()) {
-        top->savedCursor = home_.selected();
-    }
     // Single-module categories launch directly — zero extra tap
     if (ModuleRegistry::countInCategory(cat, true) == 1) {
         const size_t regIdx = ModuleRegistry::findByCategory(cat, 0);
@@ -248,7 +233,7 @@ void AppKernel::enterCategory(Category cat) {
         }
     }
     categoryView_.enter(cat, 0);
-    nav_.push({ScreenKind::Category, static_cast<uint8_t>(cat), 0});
+    nav_.pushFromMenu({ScreenKind::Category, static_cast<uint8_t>(cat), 0}, home_.selected());
     navPulse_.start(millis());
     dirty_ = Dirty::All;
 }
@@ -257,28 +242,24 @@ void AppKernel::launchModule(size_t regIdx) {
     const auto* entry = ModuleRegistry::entryAt(regIdx);
     if (!entry) return;
 
-    if (auto* top = nav_.top(); top && top->kind == ScreenKind::Category) {
-        top->savedCursor = categoryView_.selected();
-    } else if (top && top->kind == ScreenKind::Module) {
-        // Defer exit of current module until caller returns from onInput().
-        exitActiveModule();
+    if (const auto* top = nav_.top(); top && top->kind == ScreenKind::Module) exitActiveModule();
+    const NavEntry target{ScreenKind::Module, static_cast<uint8_t>(regIdx), 0};
+    if (!nav_.pushFromMenu(target, home_.selected(), categoryView_.selected())) {
+        KRAX_LOGW("NAV", "Stack full launching '%s', replacing top", entry->desc.id);
+        *nav_.top() = target;
     }
+    if (!mountModule(regIdx)) {
+        popNavigation();
+        showToastInternal("Launch error", ToastTone::Err);
+    }
+}
 
+bool AppKernel::mountModule(size_t regIdx) {
+    const auto* entry = ModuleRegistry::entryAt(regIdx);
+    if (!entry) return false;
     moduleEnterHeap_ = currentFreeHeap();
     IModule* mod = ModuleRegistry::constructActive(regIdx);
-    if (!mod) {
-        showToastInternal("Launch error", ToastTone::Err);
-        return;
-    }
-
-    if (!nav_.push({ScreenKind::Module, static_cast<uint8_t>(regIdx), 0})) {
-        KRAX_LOGW("NAV", "Stack full launching '%s', replacing top", entry->desc.id);
-        if (auto* top = nav_.top()) {
-            top->kind = ScreenKind::Module;
-            top->index = static_cast<uint8_t>(regIdx);
-            top->savedCursor = 0;
-        }
-    }
+    if (!mod) return false;
     activeModuleIdx_ = regIdx;
     textEditor_.close();
     clearConfirm();
@@ -292,6 +273,7 @@ void AppKernel::launchModule(size_t regIdx) {
     } else {
         mod->onEnter(ctx_);
     }
+    return true;
 }
 
 void AppKernel::exitActiveModule() {
@@ -335,27 +317,17 @@ void AppKernel::popNavigation() {
     NavEntry popped{};
     nav_.pop(popped);
 
-    if (const auto* nowTop = nav_.top()) {
+    while (const auto* nowTop = nav_.top()) {
         if (nowTop->kind == ScreenKind::Category) {
             categoryView_.enter(static_cast<Category>(nowTop->index), nowTop->savedCursor);
         } else if (nowTop->kind == ScreenKind::Home) {
             home_.setSelected(static_cast<uint8_t>(nowTop->savedCursor));
-        } else if (nowTop->kind == ScreenKind::Module) {
-            const size_t regIdx = nowTop->index;
-            const auto* entry = ModuleRegistry::entryAt(regIdx);
-            moduleEnterHeap_ = currentFreeHeap();
-            IModule* mod = ModuleRegistry::constructActive(regIdx);
-            if (mod) {
-                activeModuleIdx_ = regIdx;
-                KRAX_LOGI("MOD", "Resume '%s' (heap=%luB)", entry ? entry->desc.id : "?",
-                           static_cast<unsigned long>(moduleEnterHeap_));
-                if (ui::Screen* scr = mod->asScreen()) {
-                    scr->onMount(*this);
-                } else {
-                    mod->onEnter(ctx_);
-                }
-            }
+        } else if (nowTop->kind == ScreenKind::Module && !mountModule(nowTop->index)) {
+            // Recover from a stale entry without leaving an empty screen.
+            nav_.pop(popped);
+            continue;
         }
+        break;
     }
     navPulse_.start(millis());
     dirty_ = Dirty::All;
@@ -393,7 +365,9 @@ bool AppKernel::handleMenuKey(const KeyEvent& ev, bool home) {
         dirty_ = Dirty::All;
         return true;
     }
-    if (shortcuts_ && key >= '1' && key <= '6') {
+    const auto shortcuts = home ? kCategoryCount : categoryView_.shortcutCount();
+    if (shortcuts_ && ((key >= '1' && key < '1' + static_cast<int>(shortcuts)) ||
+                      (home && key == 'g' && (home_.style() == 0 || home_.style() == 3)))) {
         shortcuts_ = false;
         dirty_ = Dirty::All;
         return false;
@@ -447,7 +421,7 @@ void AppKernel::handleEvent(const KeyEvent& rawEv) {
     if (top->kind != ScreenKind::Module && handleMenuKey(rawEv, top->kind == ScreenKind::Home)) return;
 
     if (top->kind == ScreenKind::Home) {
-        const KeyEvent ev = translateLegendNav(rawEv, config_.keyLegendNav);
+        const KeyEvent ev = ui::translateLegendNav(rawEv, config_.keyLegendNav);
         const bool wasExpanded = home_.expanded();
         const bool openCat = home_.handleInput(ev, lastActivityMs_);
         if (wasExpanded != home_.expanded()) dirty_ |= Dirty::Footer;
@@ -458,7 +432,7 @@ void AppKernel::handleEvent(const KeyEvent& rawEv) {
     }
 
     if (top->kind == ScreenKind::Category) {
-        const KeyEvent ev = translateLegendNav(rawEv, config_.keyLegendNav);
+        const KeyEvent ev = ui::translateLegendNav(rawEv, config_.keyLegendNav);
         bool back = false;
         size_t launchIdx = ModuleRegistry::totalCount();
         if (categoryView_.handleInput(ev, back, launchIdx)) {
@@ -497,7 +471,7 @@ void AppKernel::handleEvent(const KeyEvent& rawEv) {
         } else {
             const KeyEvent ev = mod->wantsRawKeys()
                 ? rawEv
-                : translateLegendNav(rawEv, config_.keyLegendNav);
+                : ui::translateLegendNav(rawEv, config_.keyLegendNav);
             if (mod->onInput(ctx_, ev) == ModuleResult::Exit || popRequested_) {
                 popRequested_ = false;
                 pendingModuleId_[0] = '\0';
@@ -637,7 +611,7 @@ void AppKernel::renderDirty(uint32_t nowMs) {
         if (dirty_ & Dirty::Content) {
             canvas_.render(ui::Layout::kContent, t.bg, [&](ui::BandPainter& p) {
                 if (updating) ui::drawUpdatePanel(p, t, updateProgress_);
-                else ui::drawShortcutPanel(p, t, top->kind == ScreenKind::Home);
+                else ui::drawShortcutPanel(p, t, top->kind == ScreenKind::Home, categoryView_.shortcutCount());
             });
         }
     } else if (top->kind == ScreenKind::Home && (homeDue || (dirty_ & Dirty::Content) ||
@@ -683,8 +657,11 @@ void AppKernel::renderDirty(uint32_t nowMs) {
             hintCount = 1;
         } else if (shortcuts_) {
             static constexpr ui::KeyHint help[] = {{"Key", "Launch"}, {"Esc", "Close"}};
-            hints = help;
-            hintCount = 2;
+            static constexpr ui::KeyHint grid[] = {{"G", "Grid"}, {"Key", "Launch"}, {"Esc", "Close"}};
+            static constexpr ui::KeyHint list[] = {{"G", "List"}, {"Key", "Launch"}, {"Esc", "Close"}};
+            const bool home = top->kind == ScreenKind::Home;
+            hints = home && home_.style() == 0 ? grid : home && home_.style() == 3 ? list : help;
+            hintCount = hints == help ? 2 : 3;
         } else if (top->kind == ScreenKind::Home) {
             hints = home_.footerHints(hintCount);
         } else if (top->kind == ScreenKind::Category) {
@@ -726,7 +703,7 @@ void AppKernel::tick(bool pollUsb) {
     uint8_t processed = 0;
     while (processed < 12 && hal_.keyboard.nextEvent(ev)) {
         if (ev.type == KeyEventType::Press) {
-            const KeyEvent key = translateLegendNav(ev, config_.keyLegendNav);
+            const KeyEvent key = ui::translateLegendNav(ev, config_.keyLegendNav);
             const char* cap = key.isBack() ? "Esc" : key.isSelect() ? "Ent" :
                               key.isUp() ? "↑" : key.isDown() ? "↓" :
                               key.isLeft() ? "←" : key.isRight() ? "→" :

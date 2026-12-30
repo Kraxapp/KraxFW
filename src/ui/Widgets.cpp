@@ -337,7 +337,7 @@ void drawKeyValueRow(BandPainter& p, const Theme& t, int16_t x, int16_t cy, int1
     if (avail <= 0) return;
     const int16_t vw = p.textWidth(value, FontRole::Mono);
     if (vw <= avail) {
-        p.drawTextMidRight(value, static_cast<int16_t>(x + w), cy, valueColor, FontRole::Mono);
+        p.drawTextMidLeft(value, static_cast<int16_t>(x + w - vw), cy, valueColor, FontRole::Mono);
     } else {
         p.drawTextEllipsized(value, static_cast<int16_t>(x + kw + 8), cy, avail, valueColor, FontRole::Mono);
     }
@@ -400,7 +400,7 @@ void drawBadge(BandPainter& p, const Theme& t, int16_t rightX, int16_t cy, const
     const int16_t bx = static_cast<int16_t>(rightX - bw);
     const int16_t by = static_cast<int16_t>(cy - bh / 2);
     p.fillRoundRect(bx, by, bw, bh, 3, bg);
-    p.drawTextMidCentered(label, static_cast<int16_t>(bx + bw / 2), cy, fg, FontRole::Micro);
+    p.drawTextMidLeft(label, static_cast<int16_t>(bx + 4), cy, fg, FontRole::Micro);
 }
 
 void drawScrollbar(BandPainter& p, const Theme& t, int16_t x, int16_t y, int16_t h,

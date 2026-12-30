@@ -1,6 +1,7 @@
 #pragma once
 
 #include "KbcFormat.hpp"
+#include "core/Utf8.hpp"
 #include <cstring>
 #include <memory>
 #include <new>
@@ -13,12 +14,14 @@ struct KbcLayout {
     size_t functions = 0;
     size_t strings = 0;
     size_t code = 0;
+    uint16_t maxBranchBytes = 0;
 
     const char* check(const KbcHeader& h, size_t size) {
         if (size < sizeof(h) || size > kKbcMaxFileSize) return "Bad KBC size";
         if (memcmp(h.magic, kKbcMagic, 4) || h.version != kKbcVersion) return "Bad KBC header";
         if (h.globalCount > kKbcMaxGlobals) return "Too many globals";
         if (!h.funcCount || h.funcCount > kKbcMaxFuncs) return "Bad func count";
+        maxBranchBytes = 0;
         functions = sizeof(h) + static_cast<size_t>(h.strCount) * sizeof(uint16_t);
         strings = functions + static_cast<size_t>(h.funcCount) * sizeof(KbcFuncDesc);
         code = strings + h.strPoolBytes;
@@ -55,7 +58,9 @@ inline const char* validateKbc(const uint8_t* data, size_t size, KbcLayout& layo
         if (start != stringPos || start >= h.strPoolBytes) return "Bad string offset";
         const void* end = memchr(pool + start, 0, h.strPoolBytes - start);
         if (!end) return "Unterminated str";
-        stringPos = static_cast<const uint8_t*>(end) - pool + 1;
+        const size_t bytes = static_cast<const uint8_t*>(end) - (pool + start);
+        if (utf8::prefix(reinterpret_cast<const char*>(pool + start), bytes) != bytes) return "Bad UTF-8";
+        stringPos += bytes + 1;
     }
     if (stringPos != h.strPoolBytes) return "Bad string pool";
 
@@ -92,7 +97,7 @@ inline const char* validateKbc(const uint8_t* data, size_t size, KbcLayout& layo
                     if (kbcWord(op + 1) >= h.strCount) return "Bad str idx";
                     break;
                 case KbcOp::NewArr:
-                    if (op[1] > 32) return "Array limit";
+                    if (op[1] > kKbcMaxArrayLength) return "Array limit";
                     break;
                 case KbcOp::Jmp:
                 case KbcOp::Jz:
@@ -100,7 +105,7 @@ inline const char* validateKbc(const uint8_t* data, size_t size, KbcLayout& layo
                     jumps = true;
                     break;
                 case KbcOp::Call:
-                    if (kbcWord(op + 1) >= h.funcCount || op[3] > 128) return "Bad call";
+                    if (kbcWord(op + 1) >= h.funcCount || op[3] > kKbcMaxStack) return "Bad call";
                     break;
                 case KbcOp::Sys: {
                     const uint16_t id = kbcWord(op + 1);
@@ -113,6 +118,7 @@ inline const char* validateKbc(const uint8_t* data, size_t size, KbcLayout& layo
             pc += n;
         }
         if (!jumps) continue;
+        if (fn.codeLen > layout.maxBranchBytes) layout.maxBranchBytes = fn.codeLen;
         for (size_t pos = fn.entryPc; pos < end; pos += opcodeSize(code[pos])) {
             const auto op = static_cast<KbcOp>(code[pos]);
             if (op != KbcOp::Jmp && op != KbcOp::Jz && op != KbcOp::Jnz) continue;

@@ -490,7 +490,7 @@ static void drawListeningScene(BandPainter& p, const Theme& t, bool ble, uint8_t
             const unsigned age = (f + 6 * wave) % 12;
             const int r = 28 + age * 3;
             const uint16_t ink = age < 4 ? t.accentBright : age < 8 ? t.accent : t.textDim;
-            p.drawArc(cx, cy - 3, r, r - 1, side < 0 ? 160 : 340, side < 0 ? 200 : 20, ink);
+            p.drawArc(cx, cy - 3, r, r - 1, side < 0 ? 160.f : 340.f, side < 0 ? 200.f : 20.f, ink);
         }
     }
     p.fillRect(cx - 3, cy + 5, 6, 2, t.onAccent);

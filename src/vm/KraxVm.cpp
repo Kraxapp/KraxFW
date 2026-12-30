@@ -144,7 +144,7 @@ void KraxVm::unload(ui::UiHost* host) {
     stopRequested_ = false;
     keepAwake_ = false;
     dirty_ = false;
-    customFooterCount_ = 0;
+    footer_.count = 0;
     dl_.clear();
 }
 
@@ -204,7 +204,7 @@ bool KraxVm::install(std::unique_ptr<uint8_t[]> bytes, size_t size, const char* 
     stopRequested_ = false;
     keepAwake_ = false;
     dirty_ = false;
-    customFooterCount_ = 0;
+    footer_.count = 0;
     lastGasUsed_ = 0;
     peakGas_ = 0;
     lastFrameUs_ = 0;
@@ -238,30 +238,8 @@ bool KraxVm::consumeDirty() {
 }
 
 const ui::KeyHint* KraxVm::customFooterHints(size_t& outCount) const {
-    outCount = customFooterCount_;
-    return customFooterCount_ > 0 ? footerHints_ : nullptr;
-}
-
-bool KraxVm::setCustomFooter(const char* k0, const char* l0,
-                             const char* k1, const char* l1,
-                             const char* k2, const char* l2, uint8_t count) {
-    const char* ks[3] = {k0, k1, k2};
-    const char* ls[3] = {l0, l1, l2};
-    bool changed = false;
-    uint8_t n = 0;
-    for (uint8_t i = 0; i < count && i < 3; ++i) {
-        if (!ks[i] || !ls[i]) continue;
-        if (strcmp(footerKeys_[n], ks[i]) || strcmp(footerLbls_[n], ls[i])) {
-            changed = true;
-            utf8::copy(footerKeys_[n], sizeof(footerKeys_[n]), ks[i]);
-            utf8::copy(footerLbls_[n], sizeof(footerLbls_[n]), ls[i]);
-        }
-        footerHints_[n] = {footerKeys_[n], footerLbls_[n]};
-        ++n;
-    }
-    changed |= customFooterCount_ != n;
-    customFooterCount_ = n;
-    return changed;
+    outCount = footer_.count;
+    return footer_.count ? footerHints_ : nullptr;
 }
 
 // =============================================================================

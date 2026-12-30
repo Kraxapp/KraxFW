@@ -1,46 +1,29 @@
 #!/usr/bin/env python3
 """
 Generate compact 4-bit grayscale anti-aliased PROGMEM fonts for KraxFW (LovyanGFX strip renderer).
-Uses open-source DejaVu Sans / DejaVu Sans Mono fonts (zero heap at runtime, ~45 KB Flash total).
+Uses Noto Sans, Rubik and Liberation Mono. See tools/fonts/OFL.txt for notices.
 
 Usage:
-    python tools/gen_fonts.py
+    python tools/gen_fonts.py [--font-dir PATH] [--check]
 """
 from __future__ import annotations
 
+import argparse
 import os
+from pathlib import Path
 from dataclasses import dataclass
-from typing import List, Sequence, Tuple
+from typing import List, Tuple
 from PIL import Image, ImageDraw, ImageFont
 
-OUT_HPP = os.path.join("src", "ui", "SmoothFonts.hpp")
-OUT_CPP = os.path.join("src", "ui", "SmoothFonts.cpp")
+OUT_CPP = Path(__file__).resolve().parents[1] / "src/ui/SmoothFonts.cpp"
+FONT_DIR = os.environ.get("KRAX_FONT_DIR", r"C:\Windows\Fonts")
 
-FONT_DIR = r"C:\Windows\Fonts"
-
-# Standard ASCII printable + minimal UI punctuation (ellipsis, middle dot, en-dash, degree, mult, bullet, arrows)
-BASE_CPS: List[int] = list(range(0x20, 0x7F)) + [
-    0x00B0,  # °
-    0x00B7,  # ·
-    0x00D7,  # ×
-    0x2013,  # –
-    0x2022,  # •
-    0x2026,  # …
-    0x2190,  # ←
-    0x2191,  # ↑
-    0x2192,  # →
-    0x2193,  # ↓
-]
-
-# Compact Hero set (big % / numeric / single-key readouts — saves ~15 KB Flash)
-HERO_CPS: List[int] = sorted(
-    set(
-        [ord(c) for c in " 0123456789%.-+:/_<>!?'\"#()[]"]
-        + list(range(ord("A"), ord("Z") + 1))
-        + list(range(ord("a"), ord("z") + 1))
-        + [0x00B0, 0x2190, 0x2191, 0x2192, 0x2193]
-    )
-)
+# All faces use the same order. ASCII and the contiguous Cyrillic alphabet
+# have direct indexes. Only the remaining characters need a lookup table.
+ASCII = list(range(0x20, 0x7F))
+CYRILLIC = list(range(0x410, 0x450))
+SYMBOLS = sorted({ord(ch) for ch in "ЁёЄєІіЇїҐґЎў°·×±«»–—•…№←↑→↓"})
+CODEPOINTS = ASCII + CYRILLIC + SYMBOLS
 
 
 @dataclass
@@ -60,19 +43,16 @@ class FontSpec:
     symbol: str
     ttf_file: str
     px_size: int
-    codepoints: Sequence[int]
     gamma: float = 0.85  # Slight boost keeps thin 9-11px strokes crisp on ST7789V2 IPS
 
 
-# Network names and UI labels use full ASCII + UI symbols + Cyrillic.
-NAME_CPS = sorted(BASE_CPS + [0x401, 0x451] + list(range(0x410, 0x450)))
 SPECS: List[FontSpec] = [
-    FontSpec("kFontMicro",   "NotoSans-Regular.ttf", 9,  NAME_CPS, gamma=0.80),
-    FontSpec("kFontBody",    "NotoSans-Regular.ttf", 11, NAME_CPS, gamma=0.82),
-    FontSpec("kFontTitle",   "NotoSans-Bold.ttf",    11, NAME_CPS, gamma=0.86),
-    FontSpec("kFontHeading", "Rubik-Bold.ttf",       15, HERO_CPS, gamma=0.90),
-    FontSpec("kFontMono",    "CascadiaMono.ttf",     9,  BASE_CPS, gamma=0.78),
-    FontSpec("kFontHero",    "Rubik-Bold.ttf",       22, HERO_CPS, gamma=0.94),
+    FontSpec("kFontMicro",   "NotoSans-Regular.ttf",     9, gamma=0.80),
+    FontSpec("kFontBody",    "NotoSans-Regular.ttf",    11, gamma=0.82),
+    FontSpec("kFontTitle",   "NotoSans-Bold.ttf",       11, gamma=0.86),
+    FontSpec("kFontHeading", "Rubik-Bold.ttf",          15, gamma=0.90),
+    FontSpec("kFontMono",    "LiberationMono-Regular.ttf", 10, gamma=0.78),
+    FontSpec("kFontHero",    "Rubik-Bold.ttf",          22, gamma=0.94),
 ]
 
 
@@ -95,8 +75,8 @@ def arrow_pixels(cp: int) -> bytes:
     return pack_4bit([15 if (x, y) in ink else 0 for y in range(7) for x in range(7)])
 
 
-def build_font(spec: FontSpec) -> Tuple[int, int, int, List[GlyphSpec], bytes]:
-    font_path = os.path.join(FONT_DIR, spec.ttf_file)
+def build_font(spec: FontSpec, font_dir: str) -> Tuple[int, int, int, List[GlyphSpec], bytes]:
+    font_path = os.path.join(font_dir, spec.ttf_file)
     if not os.path.isfile(font_path):
         raise FileNotFoundError(f"Font not found: {font_path}")
 
@@ -112,7 +92,8 @@ def build_font(spec: FontSpec) -> Tuple[int, int, int, List[GlyphSpec], bytes]:
     glyphs: List[GlyphSpec] = []
     blob = bytearray()
 
-    for cp in sorted(set(spec.codepoints)):
+    offsets: dict[bytes, int] = {}
+    for cp in CODEPOINTS:
         if 0x2190 <= cp <= 0x2193:
             packed = arrow_pixels(cp)
             glyphs.append(GlyphSpec(cp, 7, 7, 8, 0, -4 - cap_height // 2, len(blob), packed))
@@ -152,7 +133,7 @@ def build_font(spec: FontSpec) -> Tuple[int, int, int, List[GlyphSpec], bytes]:
         x0, y0, x1, y1 = bbox
         crop = img.crop(bbox)
         w, h = crop.size
-        raw = list(crop.getdata())
+        raw = crop.tobytes()
         q4: List[int] = []
         for a in raw:
             if a <= 4:
@@ -165,8 +146,10 @@ def build_font(spec: FontSpec) -> Tuple[int, int, int, List[GlyphSpec], bytes]:
                 q4.append(lvl)
 
         packed = pack_4bit(q4)
-        offset = len(blob)
-        blob.extend(packed)
+        if packed not in offsets:
+            offsets[packed] = len(blob)
+            blob.extend(packed)
+        offset = offsets[packed]
 
         glyphs.append(
             GlyphSpec(
@@ -181,6 +164,10 @@ def build_font(spec: FontSpec) -> Tuple[int, int, int, List[GlyphSpec], bytes]:
             )
         )
 
+    if len(blob) > 65535:
+        raise ValueError(f"{spec.symbol} exceeds the 16-bit bitmap offset range")
+    if len(glyphs) != len(CODEPOINTS):
+        raise ValueError(f"Missing glyphs in {spec.symbol}")
     return line_h, ascent, cap_height, glyphs, bytes(blob)
 
 
@@ -193,11 +180,15 @@ def format_bytes(data: bytes, indent: str = "    ", per_line: int = 16) -> str:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--font-dir", default=FONT_DIR)
+    parser.add_argument("--check", action="store_true", help="Verify generated tables without writing")
+    args = parser.parse_args()
     results = []
-    total_flash = 0
+    total_flash = 2 * len(SYMBOLS)
     for spec in SPECS:
-        line_h, ascent, cap_h, glyphs, blob = build_font(spec)
-        struct_bytes = len(glyphs) * 12 + len(blob)
+        line_h, ascent, cap_h, glyphs, blob = build_font(spec, args.font_dir)
+        struct_bytes = len(glyphs) * 8 + len(blob)
         total_flash += struct_bytes
         print(
             f"{spec.symbol:11s} ({spec.ttf_file} {spec.px_size}px): "
@@ -208,53 +199,14 @@ def main() -> None:
 
     print(f"TOTAL estimated Flash: {total_flash} B ({total_flash / 1024:.1f} KB)")
 
-    hpp = """#pragma once
-
-#include <cstddef>
-#include <cstdint>
-
-namespace krax::ui {
-
-// Packed 4-bit grayscale anti-aliased glyph stored in Flash (zero heap allocation).
-struct SmoothGlyph {
-    uint16_t codepoint;
-    uint8_t width;
-    uint8_t height;
-    uint8_t xAdvance;
-    int8_t xOffset;
-    int8_t yOffset;
-    uint8_t reserved;
-    uint32_t bitmapOffset;
-};
-
-struct SmoothFont {
-    uint8_t lineHeight;
-    uint8_t ascent;
-    uint8_t capHeight;
-    uint16_t glyphCount;
-    const SmoothGlyph* glyphs;
-    const uint8_t* bitmap;
-};
-
-extern const SmoothFont kFontMicro;
-extern const SmoothFont kFontBody;
-extern const SmoothFont kFontTitle;
-extern const SmoothFont kFontHeading;
-extern const SmoothFont kFontMono;
-extern const SmoothFont kFontHero;
-
-const SmoothGlyph* findSmoothGlyph(const SmoothFont& font, uint16_t codepoint);
-
-// Decodes one UTF-8 codepoint from *ptr, advancing *ptr past it.
-uint16_t nextUtf8Codepoint(const char*& ptr);
-
-} // namespace krax::ui
-"""
-
     cpp_parts: List[str] = [
+        "// Generated by tools/gen_fonts.py. Font notices in tools/fonts/OFL.txt.",
         '#include "SmoothFonts.hpp"',
         "",
         "namespace krax::ui {",
+        "",
+        "const uint16_t kExtraGlyphs[] = {" + ", ".join(f"0x{cp:04X}" for cp in SYMBOLS) + "};",
+        "const uint16_t kExtraGlyphCount = sizeof(kExtraGlyphs) / sizeof(kExtraGlyphs[0]);",
         "",
         "namespace {",
         "",
@@ -269,8 +221,8 @@ uint16_t nextUtf8Codepoint(const char*& ptr);
         cpp_parts.append(f"const SmoothGlyph k{tag}Glyphs[] = {{")
         for g in glyphs:
             cpp_parts.append(
-                f"    {{0x{g.cp:04X}, {g.width}, {g.height}, {g.x_advance}, "
-                f"{g.x_offset}, {g.y_offset}, 0, {g.offset}u}},"
+                f"    {{{g.width}, {g.height}, {g.x_advance}, "
+                f"{g.x_offset}, {g.y_offset}, {g.offset}u}}, // U+{g.cp:04X}"
             )
         cpp_parts.append("};")
         cpp_parts.append("")
@@ -284,64 +236,18 @@ uint16_t nextUtf8Codepoint(const char*& ptr);
             f"const SmoothFont {spec.symbol} = {{"
             f"{line_h}, {ascent}, {cap_h}, "
             f"static_cast<uint16_t>(sizeof(k{tag}Glyphs) / sizeof(k{tag}Glyphs[0])), "
-            f"k{tag}Glyphs, k{tag}Bitmap}};"
+            f"sizeof(k{tag}Bitmap), k{tag}Glyphs, k{tag}Bitmap}};"
         )
 
-    cpp_parts.append(
-        """
-const SmoothGlyph* findSmoothGlyph(const SmoothFont& font, uint16_t codepoint) {
-    if (!font.glyphs || font.glyphCount == 0) return nullptr;
-    int32_t lo = 0;
-    int32_t hi = static_cast<int32_t>(font.glyphCount) - 1;
-    while (lo <= hi) {
-        const int32_t mid = (lo + hi) >> 1;
-        const uint16_t cp = font.glyphs[mid].codepoint;
-        if (cp == codepoint) return &font.glyphs[mid];
-        if (cp < codepoint) lo = mid + 1;
-        else hi = mid - 1;
-    }
-    return nullptr;
-}
-
-uint16_t nextUtf8Codepoint(const char*& ptr) {
-    const uint8_t b0 = static_cast<uint8_t>(*ptr++);
-    if (b0 < 0x80u) return b0;
-    if ((b0 & 0xE0u) == 0xC0u) {
-        const uint8_t b1 = static_cast<uint8_t>(*ptr);
-        if ((b1 & 0xC0u) == 0x80u) {
-            ++ptr;
-            return static_cast<uint16_t>(((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu));
-        }
-        return '?';
-    }
-    if ((b0 & 0xF0u) == 0xE0u) {
-        const uint8_t b1 = static_cast<uint8_t>(ptr[0]);
-        if ((b1 & 0xC0u) == 0x80u) {
-            const uint8_t b2 = static_cast<uint8_t>(ptr[1]);
-            if ((b2 & 0xC0u) == 0x80u) {
-                ptr += 2;
-                return static_cast<uint16_t>(((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu));
-            }
-        }
-        return '?';
-    }
-    if ((b0 & 0xF8u) == 0xF0u) {
-        for (int i = 0; i < 3 && (*ptr & 0xC0) == 0x80; ++i) ++ptr;
-        return '?';
-    }
-    return '?';
-}
-
-} // namespace krax::ui
-"""
-    )
-
-    os.makedirs(os.path.dirname(OUT_HPP), exist_ok=True)
-    with open(OUT_HPP, "w", encoding="utf-8", newline="\n") as f:
-        f.write(hpp)
-    with open(OUT_CPP, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(cpp_parts))
-    print(f"Wrote {OUT_HPP} and {OUT_CPP}")
+    cpp_parts.extend(["", "} // namespace krax::ui", ""])
+    generated = "\n".join(cpp_parts)
+    if args.check:
+        if not OUT_CPP.exists() or OUT_CPP.read_text(encoding="utf-8") != generated:
+            raise SystemExit("Font tables differ. Verify font versions and rebuild with tools/gen_fonts.py.")
+        print("Font tables are up to date.")
+    else:
+        OUT_CPP.write_bytes(generated.encode("utf-8"))
+        print(f"Wrote {OUT_CPP}")
 
 
 if __name__ == "__main__":

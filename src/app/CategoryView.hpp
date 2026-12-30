@@ -17,6 +17,9 @@ public:
     void enter(Category cat, uint16_t savedCursor = 0);
     Category category() const { return category_; }
     uint16_t selected() const { return list_.selected(); }
+    uint16_t shortcutCount() const {
+        return list_.count() < list_.visibleRows() ? list_.count() : list_.visibleRows();
+    }
 
     bool handleInput(const KeyEvent& ev, bool& outBack, size_t& outLaunchModuleIdx);
     void animate(uint32_t now) { list_.pulse(now); }

@@ -123,6 +123,18 @@ public:
         return true;
     }
 
+    // A module may open from a menu, a keyboard shortcut, or USB. Remember
+    // the visible selection at the transition, independent of its source.
+    bool pushFromMenu(const NavEntry& entry, uint8_t homeCursor, uint16_t categoryCursor = 0) {
+        auto* parent = top();
+        if (!push(entry)) return false;
+        if (parent) {
+            if (parent->kind == ScreenKind::Home) parent->savedCursor = homeCursor;
+            if (parent->kind == ScreenKind::Category) parent->savedCursor = categoryCursor;
+        }
+        return true;
+    }
+
     bool pop(NavEntry& out) {
         if (depth_ == 0) return false;
         out = items_[--depth_];

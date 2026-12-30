@@ -192,7 +192,7 @@ void drawDeck(BandPainter& p, const Theme& t, uint8_t selected, uint8_t offset, 
     const bool isLiveRemote = cat.id == Category::Remote && (st.usbConnected || st.btConnected);
     ui::drawBadge(p, t, static_cast<int16_t>(hero.right() - 10), static_cast<int16_t>(hero.y + 20),
                   tag,
-                  isLiveRemote ? t.onAccent : t.accentBright,
+                  isLiveRemote ? t.bg : t.accentBright,
                   isLiveRemote ? t.ok : t.bg);
 
     p.drawTextEllipsized(cat.title, static_cast<int16_t>(hero.x + 11), static_cast<int16_t>(hero.y + 59),

@@ -218,10 +218,10 @@ ui::ScreenResult SettingsModule::handleThemePicker(ui::UiHost& host, const ui::I
 
     int32_t cur = static_cast<int32_t>(previewIdx_);
     bool moved = false;
-    if (action.isRight() || action.isAction()) {
+    if (action.isRight() || (action.isAction() && !(action.mods & KeyMod::Shift))) {
         cur = (cur + 1) % count;
         moved = true;
-    } else if (action.isLeft()) {
+    } else if (action.isLeft() || action.isAction()) {
         cur = (cur + count - 1) % count;
         moved = true;
     } else if (action.isDown()) {

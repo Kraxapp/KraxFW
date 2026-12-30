@@ -14,7 +14,7 @@ enum class FontRole : uint8_t {
     Micro   = 0, // NotoSans 9px AA (labels, hints, badges)
     Body    = 1, // NotoSans 11px AA (menu rows, card copy)
     Title   = 2, // NotoSans-Bold 11px AA (status bar, tiles, focused rows)
-    Mono    = 3, // CascadiaMono 9px AA (dBm, MAC, hex, mV)
+    Mono    = 3, // Liberation Mono 10px AA (dBm, MAC, hex, mV)
     Hero    = 4, // Rubik-Bold 22px AA (battery %, RSSI, key glyph)
     Heading = 5, // Rubik-Bold 15px AA (section titles, deck headers)
 };
@@ -75,6 +75,7 @@ public:
 
 private:
     static const SmoothFont& fontForRole(FontRole role);
+    bool textInBand(int16_t y, FontRole role, bool centered) const;
     void drawGlyphAt(const SmoothGlyph& g, const SmoothFont& font,
                      int16_t penX, int16_t baselineY, uint16_t color);
     void drawSpanBaseline(const char* text, int16_t x, int16_t baselineY, uint16_t color, FontRole role);

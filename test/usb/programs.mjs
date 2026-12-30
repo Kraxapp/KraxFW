@@ -1,6 +1,7 @@
 // The physical test compares actual debugger values with the preview, not
 // with an independently maintained bytecode fixture.
 import { compileAddonToKbc } from '../../lang/compiler.ts'
+import { OP } from '../../lang/isa.ts'
 import { Preview } from '../../lang/preview.ts'
 
 const programs = {}
@@ -35,6 +36,20 @@ const lines = [
   'b = 2',
   'a,b = b,a',
   'wrap = 2147483647 + 1',
+  'third = tostring(1/3)',
+  'large = tostring(10000.25)',
+  'decimal = tostring(-5.123456)',
+  'fraction = tostring(tonumber("1.125") + 0.125)',
+  'nested = ""',
+  'last = ""',
+  'do',
+  '  local root = {tostring(7)}',
+  '  root[1] = root',
+  '  local current = nil',
+  '  for j=0,299 do current = {j, tostring(j)} end',
+  '  nested = root[1][0]',
+  '  last = current[1]',
+  'end',
   // Require multiple 1 KiB transfers without spending extra gas on writes.
   ...Array.from({ length: 16 }, (_, i) => 'if false then save("unused", "' + 'x'.repeat(90) + i + '") end'),
   'done = true',
@@ -42,6 +57,11 @@ const lines = [
 compile('stress', lines.join('\n'), lines.length)
 compile('reload', 'visits=tonumber(loadValue("visits","0"))+1\nok=save("visits",visits)\nread=loadValue("visits")\ndone=true', 4)
 compile('limit', 'x=0\nwhile true do x+=1 end')
-compile('draw', 'function on_draw()\n gfx.clear(0)\n gfx.text(8,10,"Test",65535)\nend', 3)
+compile('draw', 'function on_draw()\n gfx.clear(0)\n gfx.text("Test",8,10,"sm",65535)\nend', 3)
 compile('library', 'function unused() return 1 end')
+// An otherwise well-formed file with a correct CRC must still fail before rename.
+const corrupt = compileAddonToKbc('.fn on_draw\nPUSH_NIL\nRET')
+if (!corrupt.ok) throw Error(corrupt.errors.join('\n'))
+corrupt.bytecode[corrupt.bytecode.length - corrupt.header.codeBytes] = OP.POP
+programs.underflow = { bytes: Buffer.from(corrupt.bytecode).toString('base64') }
 process.stdout.write(JSON.stringify(programs))

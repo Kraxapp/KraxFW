@@ -36,6 +36,13 @@ jobs:
             test/test_runtime/test_main.cpp -o /tmp/test_runtime
           node --experimental-strip-types test/test_runtime/fixtures.mjs /tmp/test_runtime
 
+      - name: Test font coverage and bounded text measurement
+        run: |
+          g++ -std=gnu++17 -Wall -Wextra -Werror -Isrc \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            src/ui/SmoothFonts.cpp src/ui/FontLookup.cpp test/host/fonts.cpp -o /tmp/test_fonts
+          UBSAN_OPTIONS=halt_on_error=1 /tmp/test_fonts
+
       - name: Test boot confirmation and interrupted updates
         env:
           UBSAN_OPTIONS: halt_on_error=1

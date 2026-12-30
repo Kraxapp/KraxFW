@@ -16,10 +16,12 @@ void drawUpdatePanel(BandPainter& p, const Theme& t, uint8_t progress) {
     p.drawTextMidLeft("Restarts after verification", 18, 100, t.textSecondary, FontRole::Micro);
 }
 
-void drawShortcutPanel(BandPainter& p, const Theme& t, bool home) {
+void drawShortcutPanel(BandPainter& p, const Theme& t, bool home, uint16_t rows) {
+    static constexpr const char* ranges[] = {"-", "1", "1-2", "1-3", "1-4", "1-5"};
+    const char* numberKeys = home ? "1-6" : ranges[rows < 5 ? rows : 5];
     const KeyHint keys[] = {
         {"A", "Add-ons"}, {"S", "Settings"}, {"I", "System info"}, {"B", "Battery"},
-        {"W", "WiFi setup"}, {"R", "Remote"}, {home ? "1-6" : "1-5", home ? "Category" : "Open row"},
+        {"W", "WiFi setup"}, {"R", "Remote"}, {numberKeys, home ? "Category" : "Open row"},
         home ? KeyHint{"V", "Style"} : KeyHint{"Tab", "Next row"},
     };
     for (int16_t i = 0; i < 8; ++i) {

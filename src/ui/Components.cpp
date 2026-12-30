@@ -38,21 +38,29 @@ void drawHeroBanner(BandPainter& p, const Theme& t, const Rect& area, const Hero
         textX = static_cast<int16_t>(area.x + 45);
     }
 
-    p.drawTextMidLeft(spec.valueText, textX, static_cast<int16_t>(area.y + area.h / 3 + 2),
-                      t.textPrimary, FontRole::Heading);
+    const bool split = spec.badge || spec.rightTopLabel || spec.rightValue;
+    const bool bottomBar = spec.hasProgress && !split;
+    const int16_t rightX = static_cast<int16_t>(area.right() - 8);
+    const int16_t barX = split ? static_cast<int16_t>(area.x + area.w / 2 - 8) : textX;
+    const int16_t textW = static_cast<int16_t>((split ? barX - 6 : rightX) - textX);
+    const int16_t titleY = static_cast<int16_t>(area.y + (bottomBar ? 13 : 18));
+    p.drawTextEllipsized(spec.valueText, textX, titleY, textW, t.textPrimary, FontRole::Heading);
     if (spec.subText && spec.subText[0]) {
-        p.drawTextMidLeft(spec.subText, textX, static_cast<int16_t>(area.bottom() - 11),
-                          spec.subColor ? spec.subColor : t.textSecondary, FontRole::Micro);
+        const int16_t captionY = static_cast<int16_t>(area.bottom() - (bottomBar ? 20 : 11));
+        p.drawTextEllipsized(spec.subText, textX, captionY, textW,
+                             spec.subColor ? spec.subColor : t.textSecondary, FontRole::Micro);
     }
 
-    const int16_t rightX = static_cast<int16_t>(area.right() - 8);
-    const int16_t barX = static_cast<int16_t>(area.x + area.w / 2 - 8);
+    // Add-on headlines have the full width. Only the two-column battery
+    // summary shares its top line with the bar and its second with metrics.
     const int16_t barW = static_cast<int16_t>(rightX - barX);
-
     if (spec.hasProgress && barW > 20) {
-        drawProgressBar(p, t, {barX, static_cast<int16_t>(area.y + 15), barW, 6},
+        const int16_t barY = static_cast<int16_t>(bottomBar ? area.bottom() - 9 : area.y + 15);
+        const int16_t barH = bottomBar ? 4 : 6;
+        drawProgressBar(p, t, {barX, barY, barW, barH},
                         spec.progressPct, spec.progressColor ? spec.progressColor : t.accent);
     }
+    if (!split) return;
 
     const int16_t metaY = static_cast<int16_t>(area.bottom() - 14);
     if (spec.badge && spec.badge[0]) {
@@ -193,7 +201,7 @@ bool ListView::handleAction(const InputAction& action, uint16_t& outActivated, b
         }
     }
 
-    if (action.isUp() || action.isLeft()) {
+    if (action.isUp() || action.isLeft() || (action.isAction() && (action.mods & KeyMod::Shift))) {
         return list_.move(-1, true);
     }
     if (action.isDown() || action.isRight() || action.isAction()) {

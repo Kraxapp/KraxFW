@@ -34,7 +34,7 @@ ModuleResult SystemInfoModule::onInput(AppContext& ctx, const KeyEvent& ev) {
         return ModuleResult::Stay;
     }
 
-    if (ev.isLeft() || ev.isUp()) {
+    if (ev.isLeft() || ev.isUp() || (ev.code == KeyCode::Tab && (ev.mods & KeyMod::Shift))) {
         tab_ = static_cast<uint8_t>((tab_ + kTabCount - 1u) % kTabCount);
         ctx.requestDirty(Dirty::Content);
     } else if (ev.isRight() || ev.isDown() || ev.code == KeyCode::Tab) {
@@ -147,7 +147,7 @@ void SystemInfoModule::onRender(AppContext& ctx, ui::BandPainter& p) {
 }
 
 const ui::KeyHint* SystemInfoModule::footerHints(size_t& outCount) const {
-    static constexpr ui::KeyHint kHints[] = {{"1-4", "Tab"}, {"Tab", "Next"}, {"Esc", "Back"}};
+    static constexpr ui::KeyHint kHints[] = {{"1-4", "Page"}, {"Tab", "Next"}, {"Esc", "Back"}};
     outCount = 3;
     return kHints;
 }

@@ -10,6 +10,16 @@ constexpr char     kKbcMagic[4]    = {'K', 'B', 'C', '1'};
 constexpr uint8_t  kKbcVersion     = 1;
 constexpr size_t   kKbcMaxFileSize = 32768;
 constexpr size_t   kKbcMaxGlobals  = 128;
+constexpr size_t   kKbcMaxStack = 128;
+constexpr size_t   kKbcMaxFrames = 16;
+constexpr size_t   kKbcMaxLocals = 256;
+constexpr size_t   kKbcMaxStringBytes = 2048;
+constexpr size_t   kKbcMaxStrings = 64;
+constexpr size_t   kKbcMaxArrays = 16;
+constexpr size_t   kKbcMaxArrayLength = 32;
+constexpr size_t   kKbcMaxInstructions = 48000;
+constexpr size_t   kKbcMaxDrawCommands = 128;
+constexpr size_t   kKbcMaxDrawTextBytes = 768;
 constexpr size_t   kKbcMaxFuncs    = 64;
 constexpr uint16_t kKbcInvalidFunc = 0xFFFFu;
 
@@ -111,6 +121,56 @@ inline constexpr uint8_t kOpcodeSizes[] = { 1, 1, 1, 1, 1, 1, 1, 2, 5, 5, 3, 2, 
 constexpr uint8_t opcodeSize(uint8_t opcode) {
     return opcode < sizeof(kOpcodeSizes) ? kOpcodeSizes[opcode] : 0;
 }
+
+// A negative input count selects a byte in the instruction (-1 = array size, -3 = argc).
+struct KbcStackEffect { int8_t inputs; uint8_t outputs; };
+inline constexpr KbcStackEffect kKbcStackEffects[] = {
+    {0, 0}, // NOP
+    {0, 0}, // HALT
+    {1, 0}, // POP
+    {1, 2}, // DUP
+    {0, 1}, // PUSH_NIL
+    {0, 1}, // PUSH_TRUE
+    {0, 1}, // PUSH_FALSE
+    {0, 1}, // PUSH_I8
+    {0, 1}, // PUSH_I32
+    {0, 1}, // PUSH_F32
+    {0, 1}, // PUSH_STR
+    {0, 1}, // LOAD_L
+    {1, 0}, // STORE_L
+    {0, 1}, // LOAD_G
+    {1, 0}, // STORE_G
+    {-1, 1}, // NEW_ARR
+    {2, 1}, // GET_IDX
+    {3, 0}, // SET_IDX
+    {2, 1}, // ADD
+    {2, 1}, // SUB
+    {2, 1}, // MUL
+    {2, 1}, // DIV
+    {2, 1}, // MOD
+    {1, 1}, // NEG
+    {2, 1}, // EQ
+    {2, 1}, // NEQ
+    {2, 1}, // LT
+    {2, 1}, // LE
+    {2, 1}, // GT
+    {2, 1}, // GE
+    {1, 1}, // NOT
+    {2, 1}, // CONCAT
+    {2, 1}, // BAND
+    {2, 1}, // BOR
+    {2, 1}, // BXOR
+    {1, 1}, // BNOT
+    {2, 1}, // SHL
+    {2, 1}, // SHR
+    {0, 0}, // JMP
+    {1, 0}, // JZ
+    {1, 0}, // JNZ
+    {-3, 1}, // CALL
+    {0, 0}, // RET
+    {-3, 1}, // SYS
+};
+static_assert(sizeof(kKbcStackEffects) / sizeof(KbcStackEffect) == sizeof(kOpcodeSizes));
 
 namespace KbcSys {
 // GFX

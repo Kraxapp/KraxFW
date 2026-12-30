@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AddonStore.hpp"
+#include "AddonFooter.hpp"
 #include "KbcFormat.hpp"
 #include "hal/I2cBus.hpp"
 #include "hal/Imu.hpp"
@@ -102,8 +103,8 @@ struct DrawCmd {
 };
 
 struct DisplayList {
-    static constexpr size_t kMaxCmds = 128;
-    static constexpr size_t kTextPoolBytes = 768;
+    static constexpr size_t kMaxCmds = kKbcMaxDrawCommands;
+    static constexpr size_t kTextPoolBytes = kKbcMaxDrawTextBytes;
     static constexpr size_t kQrBufSize = 144;
 
     DrawCmd  cmds[kMaxCmds]{};
@@ -126,14 +127,14 @@ struct DisplayList {
 // Instantiate dynamically on heap while addon is running; delete unconditionally on exit.
 class KraxVm {
 public:
-    static constexpr size_t   kMaxStack      = 128;
-    static constexpr size_t   kMaxFrames     = 16;
-    static constexpr size_t   kMaxLocals     = 256;
-    static constexpr size_t   kDynStrPoolLen = 2048;
-    static constexpr size_t   kMaxDynStrs    = 64;
-    static constexpr size_t   kMaxArrays     = 16;
-    static constexpr size_t   kMaxArrayLen   = 32;
-    static constexpr uint32_t kGasLimit      = 48000;
+    static constexpr size_t   kMaxStack      = kKbcMaxStack;
+    static constexpr size_t   kMaxFrames     = kKbcMaxFrames;
+    static constexpr size_t   kMaxLocals     = kKbcMaxLocals;
+    static constexpr size_t   kDynStrPoolLen = kKbcMaxStringBytes;
+    static constexpr size_t   kMaxDynStrs    = kKbcMaxStrings;
+    static constexpr size_t   kMaxArrays     = kKbcMaxArrays;
+    static constexpr size_t   kMaxArrayLen   = kKbcMaxArrayLength;
+    static constexpr uint32_t kGasLimit      = kKbcMaxInstructions;
 
     KraxVm() = default;
     ~KraxVm();
@@ -179,7 +180,7 @@ public:
     uint32_t lastFrameUs() const { return lastFrameUs_; }
     uint8_t  loadPct() const { return vmLoadPct_; }
 
-    bool hasCustomFooter() const { return customFooterCount_ > 0; }
+    bool hasCustomFooter() const { return footer_.count > 0; }
     const ui::KeyHint* customFooterHints(size_t& outCount) const;
 
     // Helpers shared with KraxVmBridge.cpp
@@ -197,9 +198,6 @@ public:
     void setDirty(bool dirty = true) { dirty_ = dirty; }
     void requestStop() { stopRequested_ = true; halted_ = true; }
     void setKeepAwake(bool on) { keepAwake_ = on; }
-    bool setCustomFooter(const char* k0, const char* l0,
-                         const char* k1, const char* l1,
-                         const char* k2, const char* l2, uint8_t count);
 
     uint8_t lastActionKind() const { return lastActionKind_; }
     char lastActionCh() const { return lastActionCh_; }
@@ -313,10 +311,8 @@ private:
     uint32_t    lastFrameUs_ = 0;
     uint8_t     vmLoadPct_ = 0;
 
-    char        footerKeys_[3][12]{};
-    char        footerLbls_[3][16]{};
-    ui::KeyHint footerHints_[3]{};
-    uint8_t     customFooterCount_ = 0;
+    AddonFooter footer_{};
+    ui::KeyHint footerHints_[AddonFooter::kPairs]{};
 
     std::unique_ptr<AddonStore> store_;
     BridgeHw    hw_{};

@@ -60,6 +60,7 @@ private:
     void wakeDisplay();
     void enterCategory(Category cat);
     void launchModule(size_t regIdx);
+    bool mountModule(size_t regIdx);
     void processPendingModule();
     void exitActiveModule();
     void popNavigation();

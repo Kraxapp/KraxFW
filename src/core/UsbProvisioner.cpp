@@ -4,6 +4,7 @@
 #include "core/FirmwareImage.hpp"
 #include "core/BootHealth.hpp"
 #include "vm/KbcFile.hpp"
+#include "vm/KbcInstall.hpp"
 #include "vm/AddonPaths.hpp"
 #include "core/LittleFsMount.hpp"
 #include "core/MemoryStats.hpp"
@@ -384,13 +385,9 @@ void UsbProvisioner::handleAddonCommit(const char* line, ToastFn onToast) {
     vm::addonPath(path, addonSlug_);
     if (addonBytes_ < sizeof(vm::KbcHeader)) return fail("invalid_kbc");
     vm::KbcFile image;
-    vm::KbcLayout layout;
     if (image.read(tmp) || image.size != addonBytes_ ||
         json_mini::crc32Update(0, image.bytes.get(), image.size) != addonCrc_) return fail("addon_verify_failed");
-    if (vm::validateKbc(image.bytes.get(), image.size, layout)) return fail("invalid_kbc");
-    vm::KbcHeader header;
-    memcpy(&header, image.bytes.get(), sizeof(header));
-    if (!vm::hasEntryPoint(header)) return fail("missing_entrypoint");
+    if (const char* error = vm::validateKbcInstall(image.bytes.get(), image.size)) return fail(error);
 
     // Replace in one LittleFS rename. A failed write, validation or rename
     // must always leave the previously runnable image and KV data intact.

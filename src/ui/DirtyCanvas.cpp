@@ -120,17 +120,13 @@ int16_t BandPainter::fontLineHeight(FontRole role) const {
 }
 
 int16_t BandPainter::textWidth(const char* text, FontRole role) const {
-    if (!text || !text[0]) return 0;
-    const SmoothFont& font = fontForRole(role);
-    int32_t w = 0;
-    const char* ptr = text;
-    while (*ptr) {
-        const uint16_t cp = nextUtf8Codepoint(ptr);
-        const SmoothGlyph* g = findSmoothGlyph(font, cp);
-        if (!g) g = findSmoothGlyph(font, '?');
-        if (g) w += g->xAdvance;
-    }
-    return static_cast<int16_t>(w);
+    return measureText(fontForRole(role), text);
+}
+
+bool BandPainter::textInBand(int16_t y, FontRole role, bool centered) const {
+    const auto& font = fontForRole(role);
+    const int top = centered ? y + (font.capHeight + 1) / 2 - font.ascent : y;
+    return top + font.lineHeight + 2 > bandY_ && top < bandY_ + bandH_;
 }
 
 void BandPainter::drawGlyphAt(const SmoothGlyph& g, const SmoothFont& font,
@@ -151,13 +147,12 @@ void BandPainter::drawGlyphAt(const SmoothGlyph& g, const SmoothFont& font,
         ? static_cast<int16_t>(bandY_ + bandH_ - gy)
         : static_cast<int16_t>(gh);
 
+    const int16_t xStart = gx < 0 ? static_cast<int16_t>(-gx) : 0;
+    const int16_t xEnd = (gx + gw) > Layout::kW ? static_cast<int16_t>(Layout::kW - gx) : static_cast<int16_t>(gw);
     for (int16_t row = yStart; row < yEnd; ++row) {
         const int16_t dstY = static_cast<int16_t>(gy + row - bandY_);
         uint16_t* dstRow = rawBuf_ + static_cast<size_t>(dstY) * Layout::kW;
         const uint32_t rowPixBase = static_cast<uint32_t>(row) * gw;
-
-        const int16_t xStart = gx < 0 ? static_cast<int16_t>(-gx) : 0;
-        const int16_t xEnd = (gx + gw) > Layout::kW ? static_cast<int16_t>(Layout::kW - gx) : static_cast<int16_t>(gw);
 
         for (int16_t col = xStart; col < xEnd; ++col) {
             const uint32_t pixIdx = rowPixBase + static_cast<uint32_t>(col);
@@ -196,13 +191,13 @@ void BandPainter::drawText(const char* text, int16_t x, int16_t y, uint16_t colo
 }
 
 void BandPainter::drawTextRight(const char* text, int16_t rightX, int16_t y, uint16_t color, FontRole role) {
-    if (!text || !text[0]) return;
+    if (!text || !*text || !textInBand(y, role, false)) return;
     const int16_t tw = textWidth(text, role);
     drawText(text, static_cast<int16_t>(rightX - tw), y, color, role);
 }
 
 void BandPainter::drawTextCentered(const char* text, int16_t centerX, int16_t y, uint16_t color, FontRole role) {
-    if (!text || !text[0]) return;
+    if (!text || !*text || !textInBand(y, role, false)) return;
     const int16_t tw = textWidth(text, role);
     drawText(text, static_cast<int16_t>(centerX - tw / 2), y, color, role);
 }
@@ -215,13 +210,13 @@ void BandPainter::drawTextMidLeft(const char* text, int16_t x, int16_t cy, uint1
 }
 
 void BandPainter::drawTextMidRight(const char* text, int16_t rightX, int16_t cy, uint16_t color, FontRole role) {
-    if (!text || !text[0]) return;
+    if (!text || !*text || !textInBand(cy, role, true)) return;
     const int16_t tw = textWidth(text, role);
     drawTextMidLeft(text, static_cast<int16_t>(rightX - tw), cy, color, role);
 }
 
 void BandPainter::drawTextMidCentered(const char* text, int16_t centerX, int16_t cy, uint16_t color, FontRole role) {
-    if (!text || !text[0]) return;
+    if (!text || !*text || !textInBand(cy, role, true)) return;
     const int16_t tw = textWidth(text, role);
     drawTextMidLeft(text, static_cast<int16_t>(centerX - tw / 2), cy, color, role);
 }
@@ -234,7 +229,7 @@ void BandPainter::drawTextEllipsized(const char* text, int16_t x, int16_t cy, in
     const int16_t topY = static_cast<int16_t>(baselineY - font.ascent);
     if (!intersects(topY, static_cast<int16_t>(font.lineHeight + 2))) return;
 
-    const int16_t fullW = textWidth(text, role);
+    const int16_t fullW = measureText(font, text, maxW);
     if (fullW <= maxW) {
         drawSpanBaseline(text, x, baselineY, color, role);
         return;

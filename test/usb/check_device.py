@@ -122,6 +122,8 @@ def exercise(board):
         for error in ("abort", "crc32_mismatch", "invalid_kbc", "missing_entrypoint"):
             board.upload(slug, programs["library"], error)
             assert board.catalog()[slug] == version
+        board.upload(slug, programs["underflow"], "kbc_stack_underflow")
+        assert board.catalog()[slug] == version
         board.check_vm(slug, programs["stress"])
         board.check_vm(slug, programs["stress"], 2)
         for name in ("reload", "limit", "draw"):
@@ -131,7 +133,7 @@ def exercise(board):
         board.request("addon_abort", slug=slug)
         board.request("addon_del", slug=slug)
         assert before == board.catalog()
-    print("Upload, preservation, VM parity, draw breakpoint, storage and gas tests passed.")
+    print("Upload, preservation, stack validation, VM parity, draw breakpoint, storage and gas tests passed.")
 
 
 def main():

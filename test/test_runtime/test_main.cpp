@@ -1,12 +1,15 @@
+#include "core/HomeModel.hpp"
 #include "core/SettingsCodec.hpp"
+#include "ui/InputAction.hpp"
 #include "core/Keypad.hpp"
 #include "core/Hex.hpp"
 #include "core/TextInput.hpp"
 #include "core/Utf8.hpp"
 #include "core/UsbProtocol.hpp"
+#include "vm/AddonFooter.hpp"
 #include "vm/AddonPaths.hpp"
 #include "vm/AddonStore.hpp"
-#include "vm/KbcValidator.hpp"
+#include "vm/KbcInstall.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +22,41 @@
 
 using namespace krax;
 using namespace krax::vm;
+
+static void navigationTests() {
+    NavStack<3> stack;
+    NavEntry entry;
+    assert(stack.push({ScreenKind::Home, 0, 0}));
+    // A hotkey or a USB launch can bypass the category view.
+    assert(stack.pushFromMenu({ScreenKind::Module, 2, 0}, 4, 17));
+    assert(stack.pop(entry) && stack.top()->savedCursor == 4);
+    assert(stack.pushFromMenu({ScreenKind::Category, 3, 0}, 3));
+    assert(stack.pushFromMenu({ScreenKind::Module, 5, 0}, 3, 7));
+    assert(!stack.pushFromMenu({ScreenKind::Module, 1, 0}, 0, 0));
+    assert(stack.pop(entry) && entry.index == 5 && stack.top()->savedCursor == 7);
+    assert(stack.pop(entry) && stack.top()->savedCursor == 3);
+
+    const KeyCode codes[] = {KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right};
+    const ui::ActionKind actions[] = {ui::ActionKind::Up, ui::ActionKind::Down,
+                                      ui::ActionKind::Left, ui::ActionKind::Right};
+    for (size_t i = 0; i < 4; ++i) {
+        const KeyEvent key{KeyCode::Char, KeyEventType::Press, ";.,/"[i]};
+        assert(ui::translateLegendNav(key, true).code == codes[i]);
+        const auto mapped = ui::InputAction::fromKeyEvent(key);
+        assert(mapped.kind == actions[i] && mapped.raw == &key);
+        const auto raw = ui::InputAction::fromKeyEvent(key, false);
+        assert(raw.kind == ui::ActionKind::Char && raw.ch == key.ch);
+    }
+    HomeModel home;
+    for (uint8_t style = 0; style < HomeModel::kStyleCount; ++style) {
+        home.setStyle(style);
+        home.restore(0);
+        home.input({KeyCode::Tab, KeyEventType::Press, 0, KeyMod::Shift}, 10);
+        assert(home.selected() == kCategoryCount - 1);
+        home.input({KeyCode::Tab, KeyEventType::Press}, 20);
+        assert(home.selected() == 0);
+    }
+}
 
 static void editorTests() {
     TextInput<5> field;
@@ -283,6 +321,74 @@ static bool valid(const Image& data) {
     return !validateKbc(data.data(), data.size(), layout);
 }
 
+static void addonFooterTests() {
+    AddonFooter footer;
+    static_assert(sizeof(footer) == 85);
+    const auto set = [&](std::vector<std::string> args) {
+        return footer.update(static_cast<uint8_t>(args.size()), [&](size_t i, char* out, size_t size) {
+            utf8::copy(out, size, args.at(i).c_str());
+        });
+    };
+    assert(!set({""}));
+    const char* text = "Enter · Запуск  Esc · Выход";
+    assert(set({text}) && footer.count == 1 && !strcmp(footer.label(0), text));
+    assert(!set({text}));
+    assert(set({std::string(45, 'a') + "🚀"}) && strlen(footer.label(0)) == 45);
+    assert(set({"A", "B", "Enter", "Выбрать", "Esc", "Домой"}));
+    assert(footer.count == 3 && !strcmp(footer.keys[1], "Enter"));
+    assert(!strcmp(footer.label(0), "B") && !strcmp(footer.label(2), "Домой"));
+    assert(set({"A", "12345678901234🚀"}) && !strcmp(footer.label(0), "12345678901234"));
+    assert(!set({"A", "12345678901234🚀"}));
+    assert(set({""}) && !footer.count);
+}
+
+static void installTests() {
+    const auto byte = [](KbcOp op) { return static_cast<uint8_t>(op); };
+    const auto check = [](const Image& code, const char* expected = nullptr) {
+        const auto data = image(code);
+        assert(valid(data)); // stack analysis is stricter than structural validation
+        const char* result = validateKbcInstall(data.data(), data.size());
+        assert(expected ? result && !strcmp(result, expected) : !result);
+    };
+    const auto pop = byte(KbcOp::Pop), push = byte(KbcOp::PushNil), ret = byte(KbcOp::Ret);
+    const auto jz = byte(KbcOp::Jz), jnz = byte(KbcOp::Jnz), jump = byte(KbcOp::Jmp);
+    const auto nop = byte(KbcOp::Nop);
+    check({pop}, "kbc_stack_underflow");
+    check({byte(KbcOp::Dup)}, "kbc_stack_underflow");
+    check({push, byte(KbcOp::GetIdx)}, "kbc_stack_underflow");
+    check({push, byte(KbcOp::NewArr), 2}, "kbc_stack_underflow");
+    check({byte(KbcOp::Call), 0, 0, 1}, "kbc_stack_underflow");
+    check({byte(KbcOp::Sys), KbcSys::UiHero, 0, 1}, "kbc_stack_underflow");
+    check({push, byte(KbcOp::NewArr), 1, pop, ret});
+    check({jz, 0, 0}, "kbc_stack_underflow");
+    check({push, jz, 1, 0, push, nop, ret}, "kbc_stack_merge");
+    check({push, jump, 0xfc, 0xff}, "kbc_stack_merge");
+    check({push, jnz, 1, 0, ret, pop}, "kbc_stack_underflow");
+    check({push, jz, 1, 0, pop, ret}, "kbc_stack_underflow");
+    check({push, jz, 1, 0, push, ret});
+    check({push, jnz, 0xfc, 0xff, ret});
+    check({jump, 1, 0, pop, ret});
+    check({ret, pop});
+    check({byte(KbcOp::Halt), pop});
+    check(Image(kKbcMaxStack, push));
+    check(Image(kKbcMaxStack + 1, push), "kbc_stack_overflow");
+
+    // 8,000 pending branches with offsets above 255. Revisit each join, then
+    // verify that even the oldest deferred fallthrough is checked.
+    Image nested{push, jz, 1, 0, nop};
+    for (size_t i = 0; i < 8000; ++i) nested.insert(nested.end(), {push, jnz, 0, 0});
+    check(nested);
+    nested[4] = pop;
+    check(nested, "kbc_stack_underflow");
+
+    auto bad = image({jump, 0xfe, 0xff});
+    assert(!strcmp(validateKbcInstall(bad.data(), bad.size()), "invalid_kbc"));
+    assert(!strcmp(validateKbcInstall(nullptr, 0), "invalid_kbc"));
+    bad = image({ret});
+    for (size_t offset = 16; offset < 28; ++offset) bad[offset] = 0xff;
+    assert(!strcmp(validateKbcInstall(bad.data(), bad.size()), "missing_entrypoint"));
+}
+
 static void kbcTests() {
     KbcHeader empty{};
     empty.initFn = empty.fnMount = empty.fnDraw = empty.fnTick = empty.fnAction = kKbcInvalidFunc;
@@ -315,6 +421,11 @@ static void verifyPreset(unsigned index) {
     const char* error = validateKbc(data.data(), length, layout);
     if (error) fprintf(stderr, "Preset %u rejected: %s\n", index, error);
     assert(!error);
+    assert(!validateKbcInstall(data.data(), length));
+    const auto first = data[layout.strings];
+    data[layout.strings] = 0xff;
+    assert(!valid(data));
+    data[layout.strings] = first;
     for (size_t n = 0; n < length; ++n) assert(validateKbc(data.data(), n, layout));
     data[layout.strings - 1] ^= 0x80; // Alter last codeLen
     assert(!valid(data));
@@ -327,6 +438,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
 #endif
+    navigationTests();
     editorTests();
     keypadTests();
     settingsTests();
@@ -334,6 +446,8 @@ int main(int argc, char** argv) {
     utf8Tests();
     usbTests();
     kbcTests();
+    installTests();
+    addonFooterTests();
     const int count = argc > 1 ? std::atoi(argv[1]) : 0;
     for (int i = 0; i < count; ++i) verifyPreset(i);
     printf("Runtime tests passed (including %d compiler fixtures).\n", count);

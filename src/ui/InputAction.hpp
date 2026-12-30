@@ -5,6 +5,20 @@
 
 namespace krax::ui {
 
+// Keep menu, screen and keycap feedback in sync. Text editors and screens
+// requesting raw events always receive the original punctuation.
+constexpr KeyEvent translateLegendNav(KeyEvent ev, bool enabled) {
+    if (!enabled || ev.code != KeyCode::Char) return ev;
+    switch (ev.ch) {
+        case ';': ev.code = KeyCode::Up;    break;
+        case '.': ev.code = KeyCode::Down;  break;
+        case ',': ev.code = KeyCode::Left;  break;
+        case '/': ev.code = KeyCode::Right; break;
+        default: break;
+    }
+    return ev;
+}
+
 // Semantic navigation/control actions decoupled from any physical keyboard or rotary encoder.
 enum class ActionKind : uint8_t {
     None = 0,
@@ -49,18 +63,7 @@ struct InputAction {
         a.mods = ev.mods;
         a.raw = &ev;
 
-        KeyCode code = ev.code;
-        if (allowLegendNav && code == KeyCode::Char) {
-            switch (ev.ch) {
-                case ';': code = KeyCode::Up; break;
-                case '.': code = KeyCode::Down; break;
-                case ',': code = KeyCode::Left; break;
-                case '/': code = KeyCode::Right; break;
-                default: break;
-            }
-        }
-
-        switch (code) {
+        switch (translateLegendNav(ev, allowLegendNav).code) {
             case KeyCode::Up:    a.kind = ActionKind::Up; break;
             case KeyCode::Down:  a.kind = ActionKind::Down; break;
             case KeyCode::Left:  a.kind = ActionKind::Left; break;

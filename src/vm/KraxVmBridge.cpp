@@ -616,24 +616,12 @@ Value KraxVm::dispatchSyscall(ui::UiHost& host, uint16_t sysId, const Value* arg
             return Value::nil();
         }
         case KbcSys::UiFooter: {
-            char ks[3][12]{};
-            char ls[3][16]{};
-            uint8_t pairs = 0;
-            if (argc == 1) {
-                char hintLine[48]{};
-                valueToStr(arg(0), hintLine, sizeof(hintLine));
-                if (hintLine[0] != '\0') {
-                    utf8::copy(ls[0], sizeof(ls[0]), hintLine);
-                    pairs = 1;
+            if (footer_.update(argc, [&](size_t i, char* dest, size_t size) {
+                valueToStr(args[i], dest, size);
+            })) {
+                for (uint8_t i = 0; i < footer_.count; ++i) {
+                    footerHints_[i] = {footer_.keys[i], footer_.label(i)};
                 }
-            } else {
-                for (uint8_t i = 0; i < 3 && (i * 2 + 1) < argc; ++i) {
-                    valueToStr(args[i * 2], ks[i], sizeof(ks[i]));
-                    valueToStr(args[i * 2 + 1], ls[i], sizeof(ls[i]));
-                    ++pairs;
-                }
-            }
-            if (setCustomFooter(ks[0], ls[0], ks[1], ls[1], ks[2], ls[2], pairs)) {
                 host.invalidate(Dirty::Footer);
             }
             return Value::nil();
