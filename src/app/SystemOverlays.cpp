@@ -1,19 +1,45 @@
 #include "SystemOverlays.hpp"
+#include "core/OtaSession.hpp"
 #include <cstdio>
 
 namespace krax::ui {
 
-void drawUpdatePanel(BandPainter& p, const Theme& t, uint8_t progress) {
-    const auto& r = Layout::kPanel;
-    drawCard(p, t, r);
-    p.drawTextMidLeft(progress == 100 ? "Verifying image" : "Writing firmware",
-                      18, 38, t.textPrimary, FontRole::Title);
+namespace {
+constexpr Rect kUpdateBar{18, 57, 204, 7};
+constexpr Rect kUpdateHeader{14, 24, 212, 28};
+constexpr Rect kPercent{166, 24, 60, 28};
+
+bool verifying(uint8_t progress) {
+    return progress >= OtaSession::kVerifyProgress;
+}
+
+void drawUpdateHeading(BandPainter& p, const Theme& t, uint8_t progress, bool includeLabel) {
+    if (includeLabel) {
+        p.drawTextMidLeft(verifying(progress) ? "Verifying image" : "Writing firmware",
+                          18, 38, t.textPrimary, FontRole::Title);
+    }
     char percent[8];
     snprintf(percent, sizeof(percent), "%u%%", progress);
-    p.drawTextMidRight(percent, r.right() - 12, 38, t.accentBright, FontRole::Heading);
-    drawProgressBar(p, t, {18, 57, 204, 7}, progress, t.accent);
+    p.drawTextMidRight(percent, Layout::kPanel.right() - 12, 38, t.accentBright, FontRole::Heading);
+}
+} // namespace
+
+void drawUpdatePanel(BandPainter& p, const Theme& t, uint8_t progress) {
+    drawCard(p, t, Layout::kPanel);
+    if (p.intersects(kUpdateHeader.y, kUpdateHeader.h)) drawUpdateHeading(p, t, progress, true);
+    drawProgressBar(p, t, kUpdateBar, progress, t.accent);
     p.drawTextMidLeft("Keep the USB cable connected", 18, 82, t.textPrimary);
     p.drawTextMidLeft("Restarts after verification", 18, 100, t.textSecondary, FontRole::Micro);
+}
+
+void redrawUpdateProgress(DirtyCanvas& canvas, const Theme& t, uint8_t previous, uint8_t next) {
+    const bool labelChanged = verifying(previous) != verifying(next);
+    canvas.render(labelChanged ? kUpdateHeader : kPercent, t.surface, [&](BandPainter& p) {
+        drawUpdateHeading(p, t, next, labelChanged);
+    });
+    canvas.render(kUpdateBar, t.surface, [&](BandPainter& p) {
+        drawProgressBar(p, t, kUpdateBar, next, t.accent);
+    });
 }
 
 void drawShortcutPanel(BandPainter& p, const Theme& t, bool home, uint16_t rows) {

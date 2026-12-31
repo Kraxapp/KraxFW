@@ -15,14 +15,21 @@ void KraxVm::renderDisplayList(const ui::UiHost& host, ui::BandPainter& p) const
     const auto& panel = host.profile().panelRect();
     const int16_t oy = ui::Layout::kContentY;
 
-    if (hasError()) {
+    const bool waitingForDraw = debug.paused &&
+        (!dl_.count || (dl_.count == 1 && dl_.cmds[0].op == DrawOp::Clear));
+    if (hasError() || waitingForDraw) {
+        const bool fault = hasError();
         ui::drawCard(p, t, panel);
-        p.drawTextMidLeft("Add-on stopped", panel.x + 12, panel.y + 19, t.danger, ui::FontRole::Heading);
-        p.drawTextEllipsized(error_, panel.x + 12, panel.y + 43, panel.w - 24, t.textPrimary, ui::FontRole::Body);
+        p.drawTextMidLeft(fault ? "Add-on stopped" : "Debugger paused",
+                          panel.x + 12, panel.y + 19, fault ? t.danger : t.warn, ui::FontRole::Heading);
+        p.drawTextEllipsized(fault ? error_ : "Step or continue over USB",
+                             panel.x + 12, panel.y + 43, panel.w - 24, t.textPrimary, ui::FontRole::Body);
         char detail[40];
-        snprintf(detail, sizeof(detail), "PC %u   ·   %lu instructions", debug.pc, static_cast<unsigned long>(lastGasUsed_));
+        snprintf(detail, sizeof(detail), "PC %u   ·   %lu instructions", debug.pc,
+                 static_cast<unsigned long>(fault ? lastGasUsed_ : debug.gas));
         p.drawTextMidLeft(detail, panel.x + 12, panel.y + 60, t.textSecondary, ui::FontRole::Mono);
-        p.drawTextMidLeft("Check this step in the debugger", panel.x + 12, panel.y + 81, t.textDim, ui::FontRole::Micro);
+        p.drawTextMidLeft(fault ? "Check this step in the debugger" : "G0 stops this add-on",
+                          panel.x + 12, panel.y + 81, t.textDim, ui::FontRole::Micro);
         return;
     }
 

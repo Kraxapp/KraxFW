@@ -14,6 +14,7 @@ struct BootHealth {
     uint32_t updateCapacity = 0;
     bool pending = false;
     bool ready = false;
+    bool confirmedNow = false;
 };
 
 const BootHealth& bootHealth();

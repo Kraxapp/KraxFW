@@ -32,6 +32,11 @@ struct PowerTelemetry {
     int16_t deltaMv = 0; // Recent change relative to baseline window
     PowerState state = PowerState::Unknown;
     bool initialized = false;
+
+    bool fresh() const { return rawMv != 0; }
+    bool lowBattery() const {
+        return fresh() && percent <= 20 && state != PowerState::Charging && state != PowerState::UsbOrFull;
+    }
 };
 
 namespace power_math {

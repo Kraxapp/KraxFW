@@ -2,7 +2,6 @@
 #include "BoardPins.hpp"
 #include "core/Logger.hpp"
 #include <Arduino.h>
-#include <Wire.h>
 #include <cmath>
 
 namespace krax {
@@ -63,33 +62,6 @@ inline int16_t le16(uint8_t lo, uint8_t hi) {
 
 } // namespace
 
-bool Imu::writeBurst(uint8_t reg, const uint8_t* data, size_t len) {
-    if (!bus_ || !bus_->isReady() || !data || len == 0) return false;
-    Wire.beginTransmission(I2cAddr::kBmi270);
-    Wire.write(reg);
-    if (Wire.write(data, len) != len) {
-        Wire.endTransmission(true);
-        return false;
-    }
-    return Wire.endTransmission(true) == 0;
-}
-
-bool Imu::readBurst(uint8_t reg, uint8_t* out, size_t len) {
-    if (!bus_ || !bus_->isReady() || !out || len == 0) return false;
-    Wire.beginTransmission(I2cAddr::kBmi270);
-    Wire.write(reg);
-    if (Wire.endTransmission(false) != 0) {
-        return false;
-    }
-    const size_t got = Wire.requestFrom(I2cAddr::kBmi270, len, true);
-    if (got != len) return false;
-    for (size_t i = 0; i < len; ++i) {
-        if (!Wire.available()) return false;
-        out[i] = static_cast<uint8_t>(Wire.read());
-    }
-    return true;
-}
-
 bool Imu::begin(I2cBus& bus) {
     if (ready_ && bus_ == &bus) return true;
     ready_ = false;
@@ -136,7 +108,7 @@ bool Imu::begin(I2cBus& bus) {
             static_cast<uint8_t>(wordAddr & 0x0Fu),
             static_cast<uint8_t>(wordAddr >> 4),
         };
-        if (!writeBurst(kRegInitAddr0, addrBytes, sizeof(addrBytes))) {
+        if (bus_->writeRegs(I2cAddr::kBmi270, kRegInitAddr0, addrBytes, sizeof(addrBytes)) != Error::None) {
             KRAX_LOGW("IMU", "INIT_ADDR write failed at %u", static_cast<unsigned>(offset));
             bus_ = nullptr;
             return false;
@@ -145,7 +117,7 @@ bool Imu::begin(I2cBus& bus) {
         for (size_t i = 0; i < chunkLen; ++i) {
             buf[i] = pgm_read_byte(&kBmi270MaxFifoCfg[offset + i]);
         }
-        if (!writeBurst(kRegInitData, buf, chunkLen)) {
+        if (bus_->writeRegs(I2cAddr::kBmi270, kRegInitData, buf, chunkLen) != Error::None) {
             KRAX_LOGW("IMU", "INIT_DATA write failed at %u", static_cast<unsigned>(offset));
             bus_ = nullptr;
             return false;
@@ -161,7 +133,12 @@ bool Imu::begin(I2cBus& bus) {
     for (uint8_t ms = 0; ms < 40; ++ms) {
         delay(1);
         const auto st = bus_->readReg8(I2cAddr::kBmi270, kRegInternalStat);
-        if (st.ok() && (st.value & 0x0Fu) == 0x01u) {
+        if (!st.ok()) {
+            KRAX_LOGW("IMU", "BMI270 status read failed");
+            bus_ = nullptr;
+            return false;
+        }
+        if ((st.value & 0x0Fu) == 0x01u) {
             initOk = true;
             break;
         }
@@ -172,13 +149,15 @@ bool Imu::begin(I2cBus& bus) {
         return false;
     }
 
-    bool ok = true;
-    ok &= (bus_->writeReg8(I2cAddr::kBmi270, kRegPwrCtrl, 0x0E) == Error::None);  // Temp + Acc + Gyr
-    ok &= (bus_->writeReg8(I2cAddr::kBmi270, kRegAccConf, 0xA8) == Error::None);  // 100 Hz, norm BWP, perf
-    ok &= (bus_->writeReg8(I2cAddr::kBmi270, kRegAccRange, 0x01) == Error::None); // +/-4g
-    ok &= (bus_->writeReg8(I2cAddr::kBmi270, kRegGyrConf, 0xA9) == Error::None);  // 200 Hz, norm BWP, perf
-    ok &= (bus_->writeReg8(I2cAddr::kBmi270, kRegGyrRange, 0x00) == Error::None); // +/-2000 deg/s
-    if (!ok) {
+    const auto set = [&](uint8_t reg, uint8_t value) {
+        return bus_->writeReg8(I2cAddr::kBmi270, reg, value) == Error::None;
+    };
+    if (!set(kRegPwrCtrl, 0x0E) ||   // Temp + Acc + Gyr
+        !set(kRegAccConf, 0xA8) ||   // 100 Hz, norm BWP, perf
+        !set(kRegAccRange, 0x01) ||  // +/-4g
+        !set(kRegGyrConf, 0xA9) ||   // 200 Hz, norm BWP, perf
+        !set(kRegGyrRange, 0x00)) {  // +/-2000 deg/s
+        set(kRegPwrCtrl, 0x00);
         KRAX_LOGW("IMU", "BMI270 sensor config failed");
         bus_ = nullptr;
         return false;
@@ -193,7 +172,7 @@ bool Imu::read(ImuSample& out) {
     if (!ready_ || !bus_) return false;
 
     uint8_t raw[12]{};
-    if (!readBurst(kRegDataStart, raw, sizeof(raw))) {
+    if (bus_->readRegs(I2cAddr::kBmi270, kRegDataStart, raw, sizeof(raw)) != sizeof(raw)) {
         return false;
     }
 
@@ -223,6 +202,38 @@ void Imu::end() {
     }
     ready_ = false;
     bus_ = nullptr;
+}
+
+const ImuSample* ImuSampler::get(I2cBus& bus) {
+    constexpr uint16_t kSampleMs = 8, kRetryReadMs = 100, kRetryInitMs = 1000;
+    if (millis() - lastMs_ < intervalMs_) return valid_ ? &sample_ : nullptr;
+
+    valid_ = false;
+    if ((!bus.isReady() && !bus.retryBegin()) || !sensor_.begin(bus)) {
+        sensor_.end();
+        failures_ = 0;
+        intervalMs_ = kRetryInitMs;
+    } else if (sensor_.read(sample_)) {
+        failures_ = 0;
+        valid_ = true;
+        intervalMs_ = kSampleMs;
+    } else if (++failures_ >= 3) {
+        sensor_.end();
+        failures_ = 0;
+        intervalMs_ = kRetryInitMs;
+    } else {
+        intervalMs_ = kRetryReadMs;
+    }
+    // Count from completion. A single I2C timeout can exceed a sample interval.
+    lastMs_ = millis();
+    return valid_ ? &sample_ : nullptr;
+}
+
+void ImuSampler::end() {
+    sensor_.end();
+    valid_ = false;
+    failures_ = 0;
+    intervalMs_ = 0;
 }
 
 } // namespace krax

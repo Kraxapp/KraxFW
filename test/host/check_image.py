@@ -1,4 +1,5 @@
 """Verify the actual PlatformIO build, package, and rejection of damaged parts."""
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -38,6 +39,16 @@ def check_image(build):
         damaged = bytearray(parts[name])
         damaged[len(damaged) // 2] ^= 0x80
         expect_failure({**parts, name: bytes(damaged)}, elf_sha, version)
+    # A consistent outer SHA alone cannot establish that a packer emitted
+    # a bootable segment layout. Exercise the inner image checks too.
+    for name in ("firmware.bin", "bootloader.bin"):
+        payload = parts[name][:-32]
+        for offset, value in ((1, b"\x10"), (28, b"\xff" * 4),
+                              (28, b"\x01\0\0\0"), (len(payload) - 1, bytes([payload[-1] ^ 1])),
+                              (len(payload) - 2, b"\x5a"), (len(payload), b"\0" * 16)):
+            changed = payload[:offset] + value + payload[offset + len(value):]
+            damaged = changed + hashlib.sha256(changed).digest()
+            expect_failure({**parts, name: damaged}, elf_sha, version)
     print("Verified ESP32-S3, ELF digest, descriptor, partition map and package for KraxFW",
           version, "in", len(parts["firmware.bin"]), "application bytes")
 

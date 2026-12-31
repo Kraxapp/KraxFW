@@ -18,6 +18,9 @@ public:
     bool nextEvent(KeyEvent& out);
     bool isReady() const { return ready_; }
     uint8_t modifiers() const { return mods_; }
+    bool held(uint8_t row, uint8_t col) const {
+        return row < kRows && col < kCols && held_[row][col];
+    }
     uint8_t heldCount() const { return heldCount_; }
     uint32_t overflowCount() const { return overflowCount_ + queue_.dropped(); }
     uint32_t busErrorCount() const { return busErrorCount_; }
@@ -30,7 +33,8 @@ private:
 
     bool configureTca();
     void busFault(uint32_t nowMs);
-    void resetMatrix();
+    void releaseMatrix();
+    void drainFifo(uint32_t nowMs);
     void processFifoByte(uint8_t raw, uint32_t nowMs);
     void handleMatrixEdge(uint8_t row, uint8_t col, bool pressed, uint8_t rawByte, uint32_t nowMs);
     void emitTranslated(uint8_t row, uint8_t col, KeyEventType type, uint8_t rawByte);
@@ -40,6 +44,7 @@ private:
 
     I2cBus* bus_ = nullptr;
     bool ready_ = false;
+    bool discardFifo_ = false;
     volatile bool irqFlag_ = false;
 
     bool held_[kRows][kCols]{};

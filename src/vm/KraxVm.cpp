@@ -128,6 +128,13 @@ void KraxVm::unload() {
     for (auto& qr : dl_.qr) qr = {};
 }
 
+bool KraxVm::matchesImage(const uint8_t* bytes, size_t size) const {
+    // The verified code segment always ends at the end of the KBC file.
+    if (!bytes || !bin_ || !code_) return false;
+    const auto loadedSize = static_cast<size_t>(code_ - bin_.get()) + header_.codeBytes;
+    return loadedSize == size && memcmp(bin_.get(), bytes, size) == 0;
+}
+
 bool KraxVm::load(const uint8_t* bytes, size_t size, const char* slug) {
     if (isMounted()) return false;
     unload();

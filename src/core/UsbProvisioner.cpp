@@ -1,18 +1,13 @@
 #include "UsbProvisioner.hpp"
-#include "BoardConfig.hpp"
-#include "core/JsonMini.hpp"
-#include "core/FirmwareImage.hpp"
 #include "core/BootHealth.hpp"
-#include "vm/KbcFile.hpp"
-#include "vm/KbcInstall.hpp"
-#include "vm/AddonPaths.hpp"
+#include "core/FirmwareImage.hpp"
+#include "core/Hex.hpp"
 #include "core/LittleFsMount.hpp"
 #include "core/MemoryStats.hpp"
 #include "modules/addons/AddonsModule.hpp"
+#include "services/ServiceHub.hpp"
 #include <Arduino.h>
 #include <LittleFS.h>
-#include <esp32-hal-tinyusb.h>
-#include <esp_system.h>
 #include <cstdio>
 #include <cstring>
 
@@ -32,59 +27,7 @@ const char* netStateLabel(NetState st) {
     }
 }
 
-char toLowerAscii(char c) {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
-bool isValidHexLen(const char* s, size_t expectedLen) {
-    if (!s) return false;
-    size_t i = 0;
-    for (; s[i] != '\0'; ++i) {
-        const char c = s[i];
-        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-        if (!ok) return false;
-    }
-    return i == expectedLen;
-}
-
-bool equalsIgnoreCase(const char* a, const char* b) {
-    if (!a || !b) return false;
-    while (*a && *b) {
-        if (toLowerAscii(*a) != toLowerAscii(*b)) return false;
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
-struct AddonListEntry {
-    char slug[41];
-    size_t size;
-    uint32_t crc;
-};
-
 } // namespace
-
-bool UsbProvisioner::ensureLittleFs() {
-    if (!fsReady_) {
-        fsReady_ = ensureLittleFsMounted(true);
-    }
-    return fsReady_;
-}
-
-void UsbProvisioner::cleanupAddonTmp() {
-    if (!addonUploadOpen_) return;
-    addonFile_.close();
-    if (fsReady_ && addonSlug_[0]) {
-        char tmp[64];
-        vm::addonPath(tmp, addonSlug_, "kbc.tmp");
-        LittleFS.remove(tmp);
-    }
-    addonUploadOpen_ = false;
-    addonSlug_[0] = '\0';
-    addonBytes_ = addonExpectedBytes_ = 0;
-    addonCrc_ = 0;
-}
 
 void UsbProvisioner::cancelTransfer() {
     ota_.cancel();
@@ -102,7 +45,7 @@ void UsbProvisioner::sendHello(const ServiceHub& services) {
     char uid[13]{};
     json_mini::getHwUid(uid);
 
-    const bool fsOk = ensureLittleFs();
+    const bool fsOk = ensureLittleFsMounted();
     const size_t fsTotal = fsOk ? LittleFS.totalBytes() : 0u;
     const size_t fsUsed = fsOk ? LittleFS.usedBytes() : 0u;
 
@@ -114,6 +57,13 @@ void UsbProvisioner::sendHello(const ServiceHub& services) {
     char escErr[96]{};
     json_mini::jsonEscape(services.net.statusText(), escErr, sizeof(escErr));
 
+    const auto& keys = services.hal.keyboard;
+    const auto& battery = services.hal.power.telemetry();
+    char sample[48]{};
+    if (battery.fresh()) {
+        snprintf(sample, sizeof(sample), ",\"battery_mv\":%u,\"battery_pct\":%u",
+                 battery.filteredMv, battery.percent);
+    }
     const auto mem = captureMemorySnapshot();
     const auto& load = currentLoadStats();
     const auto& boot = bootHealth();
@@ -123,23 +73,27 @@ void UsbProvisioner::sendHello(const ServiceHub& services) {
         "\"app_mode\":\"%s\",\"supports_usb_ota\":%s,\"supports_kbc\":true,\"supports_debug\":true,"
         "\"image_format\":1,\"supports_offsets\":true,\"supports_target\":true,\"max_chunk\":%u,\"transfer\":\"%s\","
         "\"elf_sha256\":\"%s\",\"keyboard_ready\":%s,\"vm_paused\":%s,"
+        "\"keyboard_errors\":%u,\"keyboard_overflows\":%u,\"settings_temporary\":%s,"
+        "\"uptime_sec\":%u,\"battery_ready\":%s%s,"
         "\"ota_slot\":\"%s\",\"boot_slot\":\"%s\",\"ota_state\":\"%s\",\"last_invalid_slot\":\"%s\","
         "\"boot_ok\":%s,\"reset_reason\":\"%s\",\"ota_capacity\":%u,"
         "\"heap_free\":%u,\"heap_min\":%u,\"loop_stack_min\":%u,\"cpu_pct\":%u,"
         "\"loop_busy_us\":%u,\"loop_period_us\":%u,"
-        "\"vm_active\":%s,\"vm_load_pct\":%u,\"vm_frame_us\":%u,\"vm_peak_gas\":%u,"
+        "\"vm_active\":%s,\"vm_update_pending\":%s,\"vm_load_pct\":%u,\"vm_frame_us\":%u,\"vm_peak_gas\":%u,"
         "\"fs_ready\":%s,\"fs_total\":%u,\"fs_used\":%u,\"wifi_saved_count\":%u,"
         "\"wifi_connected\":%s,\"wifi_ssid\":\"%s\",\"wifi_ip\":\"%s\","
         "\"wifi_status\":\"%s\",\"wifi_err\":\"%s\",\"wifi_reason\":%u}\n",
         uid, firmware::descriptor.version, services.net.isOnlineMode() ? "online" : "offline",
         boolean(boot.ready && boot.updateCapacity), static_cast<unsigned>(usb::kMaxChunkBytes),
         ota_.active() ? "ota" : addonUploadOpen_ ? "addon" : "idle",
-        boot.elfSha256, boolean(services.hal.keyboard.isReady()), boolean(AddonsModule::isPaused()),
+        boot.elfSha256, boolean(keys.isReady()), boolean(AddonsModule::isPaused()),
+        static_cast<unsigned>(keys.busErrorCount()), static_cast<unsigned>(keys.overflowCount()),
+        boolean(services.settings.temporary()), static_cast<unsigned>(mem.uptimeSec), boolean(battery.fresh()), sample,
         boot.runningSlot, boot.bootSlot, boot.imageState, boot.lastInvalidSlot,
         boolean(boot.ready), boot.resetReason, static_cast<unsigned>(boot.updateCapacity),
         static_cast<unsigned>(mem.freeHeap), static_cast<unsigned>(mem.minFreeHeap),
         static_cast<unsigned>(mem.stackFreeBytes), load.cpuPct, load.loopBusyUs, load.loopPeriodUs,
-        boolean(load.vmActive), load.vmLoadPct,
+        boolean(load.vmActive), boolean(AddonsModule::updatePending()), load.vmLoadPct,
         static_cast<unsigned>(load.vmFrameUs), static_cast<unsigned>(load.vmPeakGas),
         boolean(fsOk), static_cast<unsigned>(fsTotal), static_cast<unsigned>(fsUsed),
         static_cast<unsigned>(services.net.savedCount()), boolean(services.net.isConnected()), escSsid,
@@ -242,300 +196,6 @@ void UsbProvisioner::handleModeSet(const char* line, ServiceHub& services) {
                   services.net.isOnlineMode() ? "online" : "offline");
 }
 
-void UsbProvisioner::handleAddonList(const char* line) {
-    if (!ensureLittleFs()) {
-        sendError("littlefs_mount_failed");
-        return;
-    }
-
-    size_t offset = 0;
-    if (json_mini::findKeyValue(line, "offset")) {
-        if (!json_mini::extractUInt(line, "offset", offset)) {
-            sendError("invalid_offset");
-            return;
-        }
-    }
-
-    AddonListEntry entries[kAddonListPageSize]{};
-    size_t pageCount = 0;
-    size_t total = 0;
-
-    if (LittleFS.exists("/addons")) {
-        File dir = LittleFS.open("/addons");
-        if (!dir || !dir.isDirectory()) return sendError("addon_list_failed");
-        uint8_t* const crcBuf = rx_.borrowChunkBuffer();
-        for (File file = dir.openNextFile(); file; file = dir.openNextFile()) {
-            char slug[41];
-            if (file.isDirectory() || !vm::addonSlug(file.name(), slug)) continue;
-            if (total++ < offset || pageCount == kAddonListPageSize) continue;
-            auto& item = entries[pageCount++];
-            strcpy(item.slug, slug);
-            item.size = file.size();
-            size_t remaining = item.size;
-            while (remaining) {
-                const size_t n = file.read(crcBuf, remaining < usb::kMaxChunkBytes ? remaining : usb::kMaxChunkBytes);
-                if (!n || n > remaining) return sendError("addon_read_failed");
-                item.crc = json_mini::crc32Update(item.crc, crcBuf, n);
-                remaining -= n;
-            }
-        }
-    }
-
-    const bool hasMore = (offset < total) && (pageCount < (total - offset));
-    Serial.printf("{\"v\":1,\"ok\":true,\"op\":\"addon_list\",\"offset\":%u,\"total\":%u,"
-                  "\"has_more\":%s,\"addons\":[",
-                  static_cast<unsigned>(offset),
-                  static_cast<unsigned>(total),
-                  hasMore ? "true" : "false");
-
-    // addonSlug has already restricted names to a safe ASCII alphabet.
-    char crcHex[9]{};
-    for (size_t i = 0; i < pageCount; ++i) {
-        if (i > 0) Serial.print(',');
-        json_mini::crc32Hex(entries[i].crc, crcHex);
-        Serial.printf("{\"slug\":\"%s\",\"ext\":\"%s\",\"size\":%u,\"crc32\":\"%s\"}",
-                      entries[i].slug,
-                      "kbc",
-                      static_cast<unsigned>(entries[i].size),
-                      crcHex);
-    }
-    Serial.print("]}\n");
-}
-
-void UsbProvisioner::handleAddonBegin(const char* line) {
-    char slug[41];
-    if (!json_mini::extractString(line, "slug", slug, sizeof(slug)) || !vm::validSlug(slug)) {
-        return sendError("invalid_slug");
-    }
-    size_t expected = 0;
-    const auto* size = json_mini::findKeyValue(line, "size");
-    if (size && !json_mini::detail::isJsonNull(size)) {
-        if (!json_mini::extractUInt(line, "size", expected) || !expected) return sendError("invalid_size");
-        if (expected > vm::kKbcMaxFileSize) return sendError("addon_too_large");
-    }
-    char ext[8];
-    const auto* type = json_mini::findKeyValue(line, "ext");
-    if (type && !json_mini::detail::isJsonNull(type) &&
-        (!json_mini::extractString(line, "ext", ext, sizeof(ext)) || strcmp(ext, "kbc"))) {
-        return sendError(!strcmp(ext, "lua") ? "kbc_required" : "invalid_ext");
-    }
-    if (!ensureLittleFs()) return sendError("littlefs_mount_failed");
-    if (!LittleFS.exists("/addons") && !LittleFS.mkdir("/addons")) return sendError("addon_open_failed");
-
-    char tmp[64];
-    vm::addonPath(tmp, slug, "kbc.tmp");
-    addonFile_ = LittleFS.open(tmp, FILE_WRITE);
-    if (!addonFile_) return sendError("addon_open_failed");
-    strcpy(addonSlug_, slug);
-    addonBytes_ = 0;
-    addonExpectedBytes_ = expected;
-    addonCrc_ = 0;
-    addonUploadOpen_ = true;
-    lastTransferMs_ = millis();
-    Serial.printf("{\"v\":1,\"ok\":true,\"op\":\"addon_begin\",\"slug\":\"%s\",\"ext\":\"kbc\",\"max_chunk\":%u}\n",
-                  addonSlug_, static_cast<unsigned>(usb::kMaxChunkBytes));
-}
-
-static bool slugMatches(const char* line, const char* expected) {
-    char slug[41];
-    return !json_mini::findKeyValue(line, "slug") ||
-           (json_mini::extractString(line, "slug", slug, sizeof(slug)) && !strcmp(slug, expected));
-}
-
-void UsbProvisioner::handleAddonChunk(char* line) {
-    if (!addonUploadOpen_) return sendError("no_active_upload");
-    if (!slugMatches(line, addonSlug_)) return sendError("slug_mismatch");
-    size_t n = 0;
-    if (const char* error = usb::readChunk(line, addonBytes_, n)) return sendError(error);
-    const auto* raw = reinterpret_cast<const uint8_t*>(line);
-    const size_t limit = addonExpectedBytes_ ? addonExpectedBytes_ : vm::kKbcMaxFileSize;
-    if (n > limit - addonBytes_) {
-        const auto* reason = addonExpectedBytes_ ? "size_mismatch" : "addon_too_large";
-        cleanupAddonTmp();
-        return sendError(reason);
-    }
-    if (addonFile_.write(raw, n) != n) {
-        cleanupAddonTmp();
-        return sendError("addon_write_failed");
-    }
-    addonBytes_ += n;
-    addonCrc_ = json_mini::crc32Update(addonCrc_, raw, n);
-    lastTransferMs_ = millis();
-    Serial.printf("{\"v\":1,\"ok\":true,\"op\":\"addon_chunk\",\"bytes\":%u}\n", static_cast<unsigned>(addonBytes_));
-}
-
-void UsbProvisioner::handleAddonCommit(const char* line, ToastFn onToast) {
-    if (!addonUploadOpen_) return sendError("no_active_upload");
-    if (!slugMatches(line, addonSlug_)) return sendError("slug_mismatch");
-    auto fail = [&](const char* reason) {
-        cleanupAddonTmp();
-        sendError(reason);
-    };
-    if (addonExpectedBytes_ && addonExpectedBytes_ != addonBytes_) return fail("size_mismatch");
-    const auto* crc = json_mini::findKeyValue(line, "crc32");
-    if (!crc || json_mini::detail::isJsonNull(crc)) return fail("crc32_required");
-    char expected[9], actual[9];
-    if (!json_mini::extractString(line, "crc32", expected, sizeof(expected)) ||
-        !isValidHexLen(expected, 8)) return fail("invalid_crc32");
-    json_mini::crc32Hex(addonCrc_, actual);
-    if (!equalsIgnoreCase(actual, expected)) return fail("crc32_mismatch");
-
-    addonFile_.close();
-    char tmp[64], path[64];
-    vm::addonPath(tmp, addonSlug_, "kbc.tmp");
-    vm::addonPath(path, addonSlug_);
-    if (addonBytes_ < sizeof(vm::KbcHeader)) return fail("invalid_kbc");
-    vm::KbcFile image;
-    if (image.read(tmp) || image.size != addonBytes_ ||
-        json_mini::crc32Update(0, image.bytes.get(), image.size) != addonCrc_) return fail("addon_verify_failed");
-    if (const char* error = vm::validateKbcInstall(image.bytes.get(), image.size)) return fail(error);
-
-    // Replace in one LittleFS rename. A failed write, validation or rename
-    // must always leave the previously runnable image and KV data intact.
-    if (!LittleFS.rename(tmp, path)) return fail("addon_commit_failed");
-    addonUploadOpen_ = false;
-    AddonsModule::notifyFilesChanged();
-    Serial.printf("{\"v\":1,\"ok\":true,\"op\":\"addon_commit\",\"slug\":\"%s\",\"ext\":\"kbc\","
-                  "\"bytes\":%u,\"crc32\":\"%s\"}\n", addonSlug_, static_cast<unsigned>(addonBytes_), actual);
-    if (onToast) {
-        char msg[40];
-        snprintf(msg, sizeof(msg), "Installed %.29s", addonSlug_);
-        onToast(msg, ToastTone::Ok);
-    }
-}
-
-void UsbProvisioner::handleAddonDel(const char* line) {
-    char slug[41]{};
-    if (!json_mini::extractString(line, "slug", slug, sizeof(slug)) || !vm::validSlug(slug)) {
-        sendError("invalid_slug");
-        return;
-    }
-    if (!ensureLittleFs()) {
-        sendError("littlefs_mount_failed");
-        return;
-    }
-
-    if (AddonsModule::isRunning(slug)) return sendError("addon_running");
-    static constexpr const char* kExts[] = {"kbc", "kv", "kv.tmp", "kbc.tmp"};
-    char path[64]{};
-    unsigned removed = 0;
-    for (const char* ext : kExts) {
-        vm::addonPath(path, slug, ext);
-        if (LittleFS.exists(path)) {
-            if (!LittleFS.remove(path)) {
-                sendError("addon_del_failed");
-                return;
-            }
-            ++removed;
-            AddonsModule::notifyFilesChanged();
-        }
-    }
-
-    Serial.printf("{\"v\":1,\"ok\":true,\"op\":\"addon_del\",\"slug\":\"%s\",\"removed\":%u}\n",
-                  slug, removed);
-}
-
-void UsbProvisioner::handleAddonRun(const char* line, OpenModuleFn onOpenModule) {
-    char slug[41]{};
-    if (!json_mini::extractString(line, "slug", slug, sizeof(slug)) || !vm::validSlug(slug)) {
-        sendError("invalid_slug");
-        return;
-    }
-    if (!ensureLittleFs()) {
-        sendError("littlefs_mount_failed");
-        return;
-    }
-
-    char kbcPath[64]{};
-    vm::addonPath(kbcPath, slug);
-    File f = LittleFS.open(kbcPath, FILE_READ);
-    if (!f || f.isDirectory()) {
-        if (f) f.close();
-        sendError("addon_not_found");
-        return;
-    }
-    f.close();
-
-    size_t session = 0, breakpoint = 65535;
-    if (json_mini::findKeyValue(line, "session") &&
-        (!json_mini::extractUInt(line, "session", session) || !session)) return sendError("invalid_session");
-    if (json_mini::findKeyValue(line, "breakpoint") &&
-        (!session || !json_mini::extractUInt(line, "breakpoint", breakpoint) || breakpoint > 65535)) {
-        return sendError("invalid_breakpoint");
-    }
-    AddonsModule::prepareDebug(session, breakpoint);
-    AddonsModule::requestAutoLaunch(slug);
-    if (onOpenModule) {
-        onOpenModule("addons.list");
-    }
-
-    Serial.printf("{\"v\":1,\"ok\":true,\"op\":\"addon_run\",\"slug\":\"%s\"}\n", slug);
-}
-
-void UsbProvisioner::handleOtaBegin(const char* line, ToastFn onToast) {
-    size_t size = 0;
-    if (!json_mini::extractUInt(line, "size", size)) return sendError("invalid_ota_size");
-    const auto* shaValue = json_mini::findKeyValue(line, "sha256");
-    if (!shaValue || json_mini::detail::isJsonNull(shaValue)) return sendError("sha256_required");
-    char sha[65];
-    if (!json_mini::extractString(line, "sha256", sha, sizeof(sha))) return sendError("invalid_sha256");
-    char version[sizeof(firmware::Descriptor::version)], elf[65];
-    const bool bound = json_mini::findKeyValue(line, "fw_version") || json_mini::findKeyValue(line, "elf_sha256");
-    if (bound && (!json_mini::extractString(line, "fw_version", version, sizeof(version)) ||
-                  !json_mini::extractString(line, "elf_sha256", elf, sizeof(elf)))) {
-        return sendError("invalid_ota_identity");
-    }
-    const char* error = ota_.begin(size, sha, bound ? version : nullptr, bound ? elf : nullptr);
-    if (error) return sendError(error);
-    lastTransferMs_ = millis();
-    if (onToast) onToast("USB OTA...", ToastTone::Info);
-    Serial.printf("{\"v\":1,\"ok\":true,\"op\":\"ota_begin\",\"size\":%u,\"max_chunk\":%u,\"bound\":%s}\n",
-                  static_cast<unsigned>(size), static_cast<unsigned>(usb::kMaxChunkBytes), bound ? "true" : "false");
-}
-
-void UsbProvisioner::handleOtaChunk(char* line) {
-    if (!ota_.active()) return sendError("no_active_ota");
-    size_t n = 0;
-    if (const char* error = usb::readChunk(line, ota_.received(), n)) return sendError(error);
-    if (const char* error = ota_.append(reinterpret_cast<const uint8_t*>(line), n)) return sendError(error);
-    lastTransferMs_ = millis();
-    Serial.printf("{\"v\":1,\"ok\":true,\"op\":\"ota_chunk\",\"bytes\":%u}\n", static_cast<unsigned>(ota_.received()));
-}
-
-void UsbProvisioner::handleOtaCommit(const char* line, ToastFn onToast) {
-    if (!ota_.active()) return sendError("no_active_ota");
-    const auto* value = json_mini::findKeyValue(line, "sha256");
-    const bool hasSha = value && !json_mini::detail::isJsonNull(value);
-    char sha[65];
-    if (hasSha && !json_mini::extractString(line, "sha256", sha, sizeof(sha))) {
-        ota_.cancel();
-        return sendError("invalid_sha256");
-    }
-    OtaSession::Receipt receipt;
-    if (const char* error = ota_.finish(hasSha ? sha : nullptr, receipt)) return sendError(error);
-    if (onToast) onToast("Verified - restarting", ToastTone::Ok);
-    Serial.printf("{\"v\":1,\"ok\":true,\"op\":\"ota_commit\",\"bytes\":%u,"
-                  "\"sha256\":\"%s\",\"boot_slot\":\"%s\",\"rebooting\":true}\n",
-                  static_cast<unsigned>(receipt.bytes), receipt.sha256, receipt.bootSlot);
-    Serial.flush();
-    delay(150);
-    esp_restart();
-}
-
-void UsbProvisioner::handleOtaAbort() {
-    ota_.cancel();
-    Serial.print("{\"v\":1,\"ok\":true,\"op\":\"ota_abort\"}\n");
-}
-
-void UsbProvisioner::handleRebootBootloader() {
-    ota_.cancel();
-    cleanupAddonTmp();
-    Serial.print("{\"v\":1,\"ok\":true,\"op\":\"reboot_bootloader\",\"rebooting_bootloader\":true}\n");
-    Serial.flush();
-    delay(150);
-    usb_persist_restart(RESTART_BOOTLOADER);
-}
-
 void UsbProvisioner::handleLine(char* line, ServiceHub& services, ToastFn onToast,
                                 OpenModuleFn onOpenModule) {
     if (!line) return;
@@ -551,9 +211,12 @@ void UsbProvisioner::handleLine(char* line, ServiceHub& services, ToastFn onToas
     }
     if (json_mini::findKeyValue(line, "target")) {
         char actual[13], expected[13];
+        uint8_t uid[6], target[6];
         json_mini::getHwUid(actual);
         if (!json_mini::extractString(line, "target", expected, sizeof(expected)) ||
-            !equalsIgnoreCase(actual, expected)) return sendError("wrong_device");
+            !parseHex(actual, uid) || !parseHex(expected, target) || memcmp(uid, target, sizeof(uid))) {
+            return sendError("wrong_device");
+        }
     }
     if (ota_.active() && strcmp(op, "hello") && strcmp(op, "ota_chunk") && strcmp(op, "ota_commit") &&
         strcmp(op, "ota_abort")) return sendError("ota_in_progress");
@@ -579,9 +242,7 @@ void UsbProvisioner::handleLine(char* line, ServiceHub& services, ToastFn onToas
     } else if (strcmp(op, "addon_commit") == 0) {
         handleAddonCommit(line, onToast);
     } else if (strcmp(op, "addon_abort") == 0) {
-        if (addonUploadOpen_ && !slugMatches(line, addonSlug_)) return sendError("slug_mismatch");
-        cleanupAddonTmp();
-        Serial.print("{\"v\":1,\"ok\":true,\"op\":\"addon_abort\"}\n");
+        handleAddonAbort(line);
     } else if (strcmp(op, "addon_del") == 0) {
         handleAddonDel(line);
     } else if (strcmp(op, "debug") == 0) {
@@ -591,11 +252,11 @@ void UsbProvisioner::handleLine(char* line, ServiceHub& services, ToastFn onToas
     } else if (strcmp(op, "ota_begin") == 0) {
         handleOtaBegin(line, onToast);
     } else if (strcmp(op, "ota_chunk") == 0) {
-        handleOtaChunk(line);
+        handleOtaChunk(line, onToast);
     } else if (strcmp(op, "ota_commit") == 0) {
         handleOtaCommit(line, onToast);
     } else if (strcmp(op, "ota_abort") == 0) {
-        handleOtaAbort();
+        handleOtaAbort(onToast);
     } else if (strcmp(op, "reboot_bootloader") == 0) {
         handleRebootBootloader();
     } else {

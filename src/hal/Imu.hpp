@@ -28,11 +28,24 @@ public:
     bool read(ImuSample& out);
 
 private:
-    bool writeBurst(uint8_t reg, const uint8_t* data, size_t len);
-    bool readBurst(uint8_t reg, uint8_t* out, size_t len);
-
     I2cBus* bus_ = nullptr;
     bool ready_ = false;
+};
+
+// Shares one synchronous reading across the VM's separate axis queries.
+// An unavailable sensor is retried lazily, without blocking every request.
+class ImuSampler {
+public:
+    const ImuSample* get(I2cBus& bus);
+    void end();
+
+private:
+    Imu sensor_;
+    ImuSample sample_{};
+    uint32_t lastMs_ = 0;
+    uint16_t intervalMs_ = 0;
+    uint8_t failures_ = 0;
+    bool valid_ = false;
 };
 
 } // namespace krax

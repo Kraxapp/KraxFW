@@ -165,6 +165,7 @@ public:
     } debug;
     bool readDebugSlot(bool local, uint16_t slot, char* out, size_t size) const;
     bool isLoaded() const { return bin_ != nullptr; }
+    bool matchesImage(const uint8_t* bytes, size_t size) const;
     bool isMounted() const { return mountedHost_ != nullptr; }
     bool hasError() const { return error_[0] != '\0'; }
     const char* errorMsg() const { return error_; }

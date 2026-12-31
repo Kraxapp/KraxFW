@@ -22,27 +22,33 @@ void Power::begin() {
 
 uint16_t Power::sampleBatteryMvRaw() {
     uint16_t samples[kBurstSamples]{};
+    uint8_t count = 0;
     for (uint8_t i = 0; i < kBurstSamples; ++i) {
         const uint32_t pinMv = analogReadMilliVolts(BoardPins::kBatAdc);
-        samples[i] = static_cast<uint16_t>(pinMv * BoardPins::kBatDividerMul);
+        if (pinMv == 0 || pinMv > UINT16_MAX / BoardPins::kBatDividerMul) continue;
+        samples[count++] = static_cast<uint16_t>(pinMv * BoardPins::kBatDividerMul);
     }
-    return power_math::trimmedMean(samples, kBurstSamples);
+    // A disconnected or temporarily busy ADC must not seed the filter with zero.
+    return count >= 3 ? power_math::trimmedMean(samples, count) : 0;
 }
 
 bool Power::update(uint32_t nowMs, bool force) {
-    if (!force && data_.initialized && (nowMs - lastSampleMs_) < kSampleIntervalMs) {
+    if (!force && sampled_ && (nowMs - lastSampleMs_) < kSampleIntervalMs) {
         return false;
     }
+    sampled_ = true;
     lastSampleMs_ = nowMs;
 
     const uint16_t raw = sampleBatteryMvRaw();
+    const bool wasFresh = data_.rawMv != 0;
+    data_.rawMv = raw;
+    if (!raw) return wasFresh;
     const uint16_t filt = ema_.update(raw);
     const uint8_t pct = power_math::mvToPercent(filt);
 
     const uint8_t prevPct = data_.percent;
     const PowerState prevState = data_.state;
 
-    data_.rawMv = raw;
     data_.filteredMv = filt;
     data_.percent = pct;
 
@@ -75,7 +81,7 @@ bool Power::update(uint32_t nowMs, bool force) {
         windowSamples_ = 1;
     }
 
-    return (pct != prevPct) || (data_.state != prevState);
+    return !wasFresh || (pct != prevPct) || (data_.state != prevState);
 }
 
 void Power::resetMinMax() {
@@ -89,11 +95,15 @@ void Power::resetMinMax() {
     }
 }
 
+Error Power::armWakeButton() {
+    if (digitalRead(BoardPins::kBtnG0) == LOW) return Error::WakeHeld;
+    const auto pin = static_cast<gpio_num_t>(BoardPins::kBtnG0);
+    return esp_sleep_enable_ext0_wakeup(pin, 0) == ESP_OK ? Error::None : Error::WakeUnavailable;
+}
+
 void Power::enterDeepSleep() {
     KRAX_LOGI("PWR", "Entering deep sleep (wake on BtnG0 LOW)");
     delay(20);
-    // Wake on side/boot button G0 pulled LOW
-    esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(BoardPins::kBtnG0), 0);
     esp_deep_sleep_start();
 }
 

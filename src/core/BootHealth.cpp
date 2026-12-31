@@ -73,11 +73,17 @@ bool finishStartup(bool kernelReady) {
     if (const auto* app = esp_ota_get_app_description()) formatHex(app->app_elf_sha256, health.elfSha256);
     health.resetReason = reasonLabel(esp_reset_reason());
     bool valid = readImageState(running);
+    const bool expectedSlot = running && boot && running->address == boot->address;
     if (health.pending) {
         if (!kernelReady) {
             // The IDF checks for a bootable fallback before invalidating us.
             const auto err = esp_ota_mark_app_invalid_rollback_and_reboot();
             KRAX_LOGE("BOOT", "No fallback (%d)", static_cast<int>(err));
+            return false;
+        }
+        // Confirm only the image that the bootloader actually selected.
+        if (!expectedSlot) {
+            KRAX_LOGE("BOOT", "Pending image does not match boot slot");
             return false;
         }
         const auto err = esp_ota_mark_app_valid_cancel_rollback();
@@ -86,8 +92,9 @@ bool finishStartup(bool kernelReady) {
             return false;
         }
         valid = readImageState(running, true);
+        health.confirmedNow = valid;
     }
-    health.ready = kernelReady && valid && running && boot && running->address == boot->address;
+    health.ready = kernelReady && valid && expectedSlot;
     KRAX_LOGI("BOOT", "Running %s (%s), reset %s", health.runningSlot, health.imageState, health.resetReason);
     return health.ready;
 }

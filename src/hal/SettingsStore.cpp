@@ -12,6 +12,12 @@ constexpr const char* kKeyBlob = "cfg_v1";
 
 Result<AppConfig> SettingsStore::load() {
     hasSaved_ = false;
+    const auto result = readRecord();
+    loadError_ = result.err;
+    return result;
+}
+
+Result<AppConfig> SettingsStore::readRecord() {
     // The Arduino core initializes NVS. Never erase other namespaces on an open failure.
     nvs_handle_t handle = 0;
     const esp_err_t openErr = nvs_open(kNamespace, NVS_READONLY, &handle);
@@ -33,6 +39,10 @@ Result<AppConfig> SettingsStore::load() {
 }
 
 Error SettingsStore::save(const AppConfig& cfg) {
+    return loadError_ == Error::None ? persist(cfg) : loadError_;
+}
+
+Error SettingsStore::persist(const AppConfig& cfg) {
     const auto record = settings::encode(cfg, FirmwareInfo::kBuildMagic);
     if (hasSaved_ && !memcmp(&saved_, &record, sizeof(record))) return Error::None;
     nvs_handle_t handle = 0;
@@ -52,8 +62,11 @@ Error SettingsStore::save(const AppConfig& cfg) {
 
 Error SettingsStore::resetDefaults(AppConfig& out) {
     const AppConfig defaults{};
-    const auto err = save(defaults);
-    if (err == Error::None) out = defaults;
+    const auto err = persist(defaults);
+    if (err == Error::None) {
+        loadError_ = Error::None;
+        out = defaults;
+    }
     return err;
 }
 

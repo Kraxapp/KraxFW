@@ -18,6 +18,7 @@ struct StatusBarModel {
     ModuleIcon module = ModuleIcon::Generic;
     int8_t lift = 0;
     uint8_t batteryPct = 0;
+    bool batteryAvailable = true;
     PowerState powerState = PowerState::Unknown;
     bool showHeapHud = false;
     uint32_t freeHeapBytes = 0;
@@ -40,6 +41,10 @@ void drawSignalBars(BandPainter& p, const Theme& t, int16_t x, int16_t bottomY, 
 
 // Borderless tonal surface card (highlighted uses surfaceHi)
 void drawCard(BandPainter& p, const Theme& t, const Rect& r, bool highlighted = false, int16_t rad = Layout::kRadius);
+
+// A single ASCII line with a visible insertion point and horizontal scrolling.
+void drawInputField(BandPainter& p, const Theme& t, const Rect& field,
+                    const char* text, size_t cursor, const char* placeholder = nullptr);
 
 // Unified high-contrast list row (solid accent pill when selected)
 void drawListRow(BandPainter& p, const Theme& t, const Rect& r, const char* title,

@@ -25,16 +25,41 @@ static void formatKeyHero(const KeyEvent& ev, char* out, size_t n) {
         case KeyCode::Tab:      snprintf(out, n, "Tab"); break;
         case KeyCode::Space:    snprintf(out, n, "Spc"); break;
         case KeyCode::Function: snprintf(out, n, "F%u", ev.extra); break;
-        case KeyCode::RawOnly:  snprintf(out, n, "MOD"); break;
+        case KeyCode::RawOnly:
+            snprintf(out, n, "%s", ev.row == 2 ? (ev.col == 0 ? "Fn" : "Shf")
+                                                : ev.col == 0 ? "Ctl" : ev.col == 1 ? "Opt" : "Alt");
+            break;
         default:                snprintf(out, n, "?"); break;
     }
 }
 
 void KeyTesterModule::onEnter(AppContext& ctx) {
     hasEvent_ = false;
-    eventCount_ = 0;
+    testedCount_ = 0;
+    for (auto& row : tested_) row = 0;
+    ready_ = ctx.hal.keyboard.isReady();
+    errors_ = ctx.hal.keyboard.busErrorCount();
+    dropped_ = ctx.hal.keyboard.overflowCount();
     last_ = KeyEvent{};
     ctx.requestDirty(Dirty::Content | Dirty::Footer);
+}
+
+void KeyTesterModule::onTick(AppContext& ctx, uint32_t) {
+    const auto& kb = ctx.hal.keyboard;
+    if (ready_ == kb.isReady() && errors_ == kb.busErrorCount() && dropped_ == kb.overflowCount()) return;
+    ready_ = kb.isReady();
+    errors_ = kb.busErrorCount();
+    dropped_ = kb.overflowCount();
+    ctx.requestDirty(Dirty::Content | Dirty::StatusBar);
+}
+
+bool KeyTesterModule::statusContext(const AppContext& ctx, char* out, size_t maxLen, uint16_t& color) const {
+    const auto& t = ctx.getTheme(ctx.config);
+    constexpr unsigned total = Keyboard::kRows * Keyboard::kCols;
+    color = !ready_ ? t.warn : testedCount_ == total ? t.ok : t.accentBright;
+    if (!ready_) snprintf(out, maxLen, "RETRY");
+    else snprintf(out, maxLen, "%u/%u", testedCount_, total);
+    return true;
 }
 
 ModuleResult KeyTesterModule::onInput(AppContext& ctx, const KeyEvent& ev) {
@@ -47,9 +72,18 @@ ModuleResult KeyTesterModule::onInput(AppContext& ctx, const KeyEvent& ev) {
         }
     }
 
+    // Do not count the release or repeat of the key used to open this tool.
+    if (!hasEvent_ && ev.type != KeyEventType::Press) return ModuleResult::Stay;
+    if (ev.type == KeyEventType::Press && ev.row < Keyboard::kRows && ev.col < Keyboard::kCols) {
+        const auto bit = static_cast<uint16_t>(1u << ev.col);
+        if (!(tested_[ev.row] & bit)) {
+            tested_[ev.row] |= bit;
+            ++testedCount_;
+            ctx.requestDirty(Dirty::StatusBar);
+        }
+    }
     last_ = ev;
     hasEvent_ = true;
-    ++eventCount_;
     ctx.requestDirty(Dirty::Content);
     return ModuleResult::Stay;
 }
@@ -84,13 +118,12 @@ void KeyTesterModule::onRender(AppContext& ctx, ui::BandPainter& p) {
     const int16_t kh = 6;
     const int16_t gx = 16;
     const int16_t gy = 8;
-    const bool keyDown = hasEvent_ && last_.type != KeyEventType::Release && last_.row < 4 && last_.col < 14;
-    for (uint8_t r = 0; r < 4; ++r) {
+    for (uint8_t r = 0; r < Keyboard::kRows; ++r) {
         const int16_t ky = static_cast<int16_t>(matY + r * gy);
         if (!p.intersects(ky, kh)) continue;
-        for (uint8_t c = 0; c < 14; ++c) {
-            const bool active = hasEvent_ && last_.row == r && last_.col == c;
-            const uint16_t col = active ? (keyDown ? t.accent : t.accentBright) : t.surface;
+        for (uint8_t c = 0; c < Keyboard::kCols; ++c) {
+            const bool tested = (tested_[r] & (1u << c)) != 0;
+            const uint16_t col = ctx.hal.keyboard.held(r, c) ? t.accentBright : tested ? t.ok : t.surfaceHi;
             p.fillRoundRect(static_cast<int16_t>(matX + c * gx), ky, kw, kh, 2, col);
         }
     }
@@ -100,10 +133,10 @@ void KeyTesterModule::onRender(AppContext& ctx, ui::BandPainter& p) {
     if (!p.intersects(card.y, card.h)) return;
     ui::drawCard(p, t, card);
 
-    if (!hasEvent_) {
-        p.drawTextMidCentered("Press any key", card.midX(), static_cast<int16_t>(card.y + 15),
+    if (!hasEvent_ || !ready_) {
+        p.drawTextMidCentered(ready_ ? "Press each key" : "Reconnecting", card.midX(), static_cast<int16_t>(card.y + 15),
                               t.textPrimary, ui::FontRole::Title);
-        p.drawTextMidCentered("TCA8418 matrix · 0x34", card.midX(), static_cast<int16_t>(card.y + 31),
+        p.drawTextMidCentered(ready_ ? "Tested keys stay lit" : "G0 to exit", card.midX(), static_cast<int16_t>(card.y + 31),
                               t.textDim, ui::FontRole::Mono);
         return;
     }
@@ -113,20 +146,9 @@ void KeyTesterModule::onRender(AppContext& ctx, ui::BandPainter& p) {
     const int16_t hcx = static_cast<int16_t>(hx + 24);
     const int16_t hcy = static_cast<int16_t>(hy + 15);
     p.fillRoundRect(hx, hy, 48, 30, 6, t.accent);
-    // Draw crisp vector arrows because kFontHeading omits U+2190..U+2193 glyphs.
-    if (last_.code == KeyCode::Up) {
-        p.fillTriangle(hcx, static_cast<int16_t>(hcy - 7), static_cast<int16_t>(hcx - 7), static_cast<int16_t>(hcy + 5), static_cast<int16_t>(hcx + 7), static_cast<int16_t>(hcy + 5), t.onAccent);
-    } else if (last_.code == KeyCode::Down) {
-        p.fillTriangle(hcx, static_cast<int16_t>(hcy + 7), static_cast<int16_t>(hcx - 7), static_cast<int16_t>(hcy - 5), static_cast<int16_t>(hcx + 7), static_cast<int16_t>(hcy - 5), t.onAccent);
-    } else if (last_.code == KeyCode::Left) {
-        p.fillTriangle(static_cast<int16_t>(hcx - 7), hcy, static_cast<int16_t>(hcx + 5), static_cast<int16_t>(hcy - 7), static_cast<int16_t>(hcx + 5), static_cast<int16_t>(hcy + 7), t.onAccent);
-    } else if (last_.code == KeyCode::Right) {
-        p.fillTriangle(static_cast<int16_t>(hcx + 7), hcy, static_cast<int16_t>(hcx - 5), static_cast<int16_t>(hcy - 7), static_cast<int16_t>(hcx - 5), static_cast<int16_t>(hcy + 7), t.onAccent);
-    } else {
-        char hero[16];
-        formatKeyHero(last_, hero, sizeof(hero));
-        p.drawTextMidCentered(hero, hcx, hcy, t.onAccent, ui::FontRole::Heading);
-    }
+    char hero[16];
+    formatKeyHero(last_, hero, sizeof(hero));
+    p.drawTextMidCentered(hero, hcx, hcy, t.onAccent, ui::FontRole::Heading);
 
     const char* evName = last_.type == KeyEventType::Press ? "DOWN"
                        : (last_.type == KeyEventType::Repeat ? "RPT" : "UP");
@@ -139,12 +161,12 @@ void KeyTesterModule::onRender(AppContext& ctx, ui::BandPainter& p) {
     p.drawTextMidLeft(posBuf, static_cast<int16_t>(card.x + 63), static_cast<int16_t>(card.y + 14),
                       t.textPrimary, ui::FontRole::Mono);
 
-    char statBuf[32];
-    snprintf(statBuf, sizeof(statBuf), "Events #%lu · ovf %lu",
-             static_cast<unsigned long>(eventCount_),
-             static_cast<unsigned long>(ctx.hal.keyboard.overflowCount()));
-    p.drawTextMidLeft(statBuf, static_cast<int16_t>(card.x + 63), static_cast<int16_t>(card.y + 30),
-                      t.textSecondary, ui::FontRole::Micro);
+    char statBuf[48];
+    snprintf(statBuf, sizeof(statBuf), "Held %u · I2C %lu · Lost %lu", ctx.hal.keyboard.heldCount(),
+             static_cast<unsigned long>(errors_), static_cast<unsigned long>(dropped_));
+    p.drawTextEllipsized(statBuf, static_cast<int16_t>(card.x + 63), static_cast<int16_t>(card.y + 30),
+                         static_cast<int16_t>(card.w - 68), errors_ || dropped_ ? t.warn : t.textSecondary,
+                         ui::FontRole::Micro);
 }
 
 const ui::KeyHint* KeyTesterModule::footerHints(size_t& outCount) const {

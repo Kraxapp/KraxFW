@@ -25,21 +25,27 @@ ModuleResult SystemInfoModule::onInput(AppContext& ctx, const KeyEvent& ev) {
     if (ev.isBack()) return ModuleResult::Exit;
     if (!ev.isPressOrRepeat()) return ModuleResult::Stay;
 
+    if (tab_ == 2 && ev.isSelect() && ev.type == KeyEventType::Press) {
+        ctx.hal.probes = probeOnboardPeripherals(ctx.hal.i2c);
+        ctx.requestDirty(Dirty::Content);
+        return ModuleResult::Stay;
+    }
+
     if (ev.code == KeyCode::Char && ev.ch >= '1' && ev.ch < '1' + kTabCount) {
         const uint8_t next = static_cast<uint8_t>(ev.ch - '1');
         if (next != tab_) {
             tab_ = next;
-            ctx.requestDirty(Dirty::Content);
+            ctx.requestDirty(Dirty::Content | Dirty::Footer);
         }
         return ModuleResult::Stay;
     }
 
     if (ev.isLeft() || ev.isUp() || (ev.code == KeyCode::Tab && (ev.mods & KeyMod::Shift))) {
         tab_ = static_cast<uint8_t>((tab_ + kTabCount - 1u) % kTabCount);
-        ctx.requestDirty(Dirty::Content);
+        ctx.requestDirty(Dirty::Content | Dirty::Footer);
     } else if (ev.isRight() || ev.isDown() || ev.code == KeyCode::Tab) {
         tab_ = static_cast<uint8_t>((tab_ + 1u) % kTabCount);
-        ctx.requestDirty(Dirty::Content);
+        ctx.requestDirty(Dirty::Content | Dirty::Footer);
     }
     return ModuleResult::Stay;
 }
@@ -147,6 +153,11 @@ void SystemInfoModule::onRender(AppContext& ctx, ui::BandPainter& p) {
 }
 
 const ui::KeyHint* SystemInfoModule::footerHints(size_t& outCount) const {
+    if (tab_ == 2) {
+        static constexpr ui::KeyHint kHardware[] = {{"Ent", "Recheck"}, {"Tab", "Next"}, {"Esc", "Back"}};
+        outCount = 3;
+        return kHardware;
+    }
     static constexpr ui::KeyHint kHints[] = {{"1-4", "Page"}, {"Tab", "Next"}, {"Esc", "Back"}};
     outCount = 3;
     return kHints;

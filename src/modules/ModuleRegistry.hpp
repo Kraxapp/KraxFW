@@ -33,6 +33,8 @@ public:
     static IModule* active();
 
 private:
+    static const ModuleEntry kEntries[];
+    static const size_t kEntryCount;
     alignas(8) static uint8_t s_arena[kArenaSize];
     static IModule* s_active;
 };

@@ -16,16 +16,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <strings.h>
-#include <driver/i2s.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
 
 namespace krax::vm {
 
 namespace {
-
-constexpr i2s_port_t kMicI2sPort = I2S_NUM_0;
-constexpr uint32_t   kMicSampleRate = 16000;
 
 void hsvToRgb(float hDeg, float sNorm, float vNorm, uint8_t& r, uint8_t& g, uint8_t& b) {
     float h = std::isfinite(hDeg) ? fmodf(hDeg, 360.0f) : 0.0f;
@@ -60,103 +56,6 @@ void setLed(ui::UiHost& host, bool& acquired, uint8_t r, uint8_t g, uint8_t b) {
     neopixelWrite(BoardPins::kRgbLed, r, g, b);
     if (!lit && acquired) host.applyBrightness(host.services().config.brightness);
     acquired = lit;
-}
-
-bool initEs8311Mic(I2cBus& bus) {
-    auto wr = [&](uint8_t reg, uint8_t val) {
-        return bus.writeReg8(I2cAddr::kEs8311, reg, val) == Error::None;
-    };
-    if (!wr(0x00, 0x1F)) return false;
-    delay(10);
-    bool ok = true;
-    ok &= wr(0x00, 0x00);
-    ok &= wr(0x00, 0x80);
-    ok &= wr(0x01, 0xBF);
-    ok &= wr(0x02, 0x18);
-    ok &= wr(0x03, 0x10);
-    ok &= wr(0x04, 0x10);
-    ok &= wr(0x05, 0x00);
-    ok &= wr(0x06, 0x03);
-    ok &= wr(0x07, 0x00);
-    ok &= wr(0x08, 0xFF);
-    ok &= wr(0x09, 0x0C);
-    ok &= wr(0x0A, 0x0C);
-    ok &= wr(0x0D, 0x01);
-    ok &= wr(0x0E, 0x02);
-    ok &= wr(0x12, 0x02);
-    ok &= wr(0x13, 0x00);
-    ok &= wr(0x14, 0x1A);
-    ok &= wr(0x15, 0x40);
-    ok &= wr(0x16, 0x04);
-    ok &= wr(0x17, 0xBF);
-    ok &= wr(0x1C, 0x6A);
-    ok &= wr(0x32, 0x00);
-    ok &= wr(0x37, 0x08);
-    ok &= wr(0x44, 0x08);
-    return ok;
-}
-
-void shutdownEs8311Mic(I2cBus& bus) {
-    bus.writeReg8(I2cAddr::kEs8311, 0x32, 0x00);
-    bus.writeReg8(I2cAddr::kEs8311, 0x14, 0x00);
-    bus.writeReg8(I2cAddr::kEs8311, 0x0E, 0xFF);
-    bus.writeReg8(I2cAddr::kEs8311, 0x0D, 0xFC);
-    bus.writeReg8(I2cAddr::kEs8311, 0x00, 0x00);
-}
-
-bool startMicRx(I2cBus& bus) {
-    i2s_config_t cfg{};
-    cfg.mode = static_cast<i2s_mode_t>(I2S_MODE_MASTER | I2S_MODE_RX);
-    cfg.sample_rate = kMicSampleRate;
-    cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT;
-    cfg.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;
-    cfg.communication_format = I2S_COMM_FORMAT_STAND_I2S;
-    cfg.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
-    cfg.dma_buf_count = 4;
-    cfg.dma_buf_len = 128;
-    cfg.use_apll = false;
-
-    if (i2s_driver_install(kMicI2sPort, &cfg, 0, nullptr) != ESP_OK) return false;
-
-    i2s_pin_config_t pins{};
-    pins.mck_io_num = I2S_PIN_NO_CHANGE;
-    pins.bck_io_num = BoardPins::kI2sBclk;
-    pins.ws_io_num = BoardPins::kI2sLrck;
-    pins.data_out_num = I2S_PIN_NO_CHANGE;
-    pins.data_in_num = BoardPins::kI2sDin;
-
-    if (i2s_set_pin(kMicI2sPort, &pins) != ESP_OK) {
-        i2s_driver_uninstall(kMicI2sPort);
-        return false;
-    }
-    i2s_zero_dma_buffer(kMicI2sPort);
-    delay(5);
-    if (!initEs8311Mic(bus)) {
-        i2s_driver_uninstall(kMicI2sPort);
-        return false;
-    }
-    return true;
-}
-
-void stopMicRx(I2cBus& bus, bool& active) {
-    if (!active) return;
-    shutdownEs8311Mic(bus);
-    i2s_driver_uninstall(kMicI2sPort);
-    active = false;
-}
-
-bool ensureImuSample(KraxVm::BridgeHw& hw, I2cBus& bus, uint32_t nowMs) {
-    if (!hw.imuAttempted) {
-        hw.imuAttempted = true;
-        hw.imu.begin(bus);
-    }
-    if (!hw.imu.isReady()) return false;
-    if (hw.lastImuMs == 0 || (nowMs - hw.lastImuMs) >= 8u) {
-        if (hw.imu.read(hw.imuSample)) {
-            hw.lastImuMs = nowMs;
-        }
-    }
-    return true;
 }
 
 bool isGrovePin(int32_t pin) {
@@ -263,20 +162,12 @@ void KraxVm::releaseAllHardware(ui::UiHost& host) {
     auto& hal = host.services().hal;
 
     if (hw_.ledAcquired) setLed(host, hw_.ledAcquired, 0, 0, 0);
-    if (hw_.audioAcquired || hal.audio.ready()) {
-        hal.audio.end();
-        hw_.audioAcquired = false;
-    }
-    stopMicRx(hal.i2c, hw_.micActive);
+    hal.audio.end();
 
     if (hw_.irTx.isReady()) {
         hw_.irTx.end();
     }
-    if (hw_.imu.isReady()) {
-        hw_.imu.end();
-    }
-    hw_.imuAttempted = false;
-    hw_.lastImuMs = 0;
+    hw_.imu.end();
 
     if (hw_.groveBusReady) {
         hw_.groveBus.end();
@@ -304,6 +195,11 @@ Value KraxVm::dispatchHardware(ui::UiHost& host, uint16_t sysId, const Value* ar
     auto& hal = host.services().hal;
     auto arg = [&](uint8_t idx) -> Value {
         return idx < argc ? args[idx] : Value::nil();
+    };
+
+    auto imuAxis = [&](float ImuSample::*axis) {
+        const auto* sample = hw_.imu.get(hal.i2c);
+        return Value::floating(sample ? sample->*axis : 0.0f);
     };
 
     switch (sysId) {
@@ -350,7 +246,6 @@ Value KraxVm::dispatchHardware(ui::UiHost& host, uint16_t sysId, const Value* ar
         // Audio & Mic (0x0024..0x0028) — shared I2S_NUM_0
         // ---------------------------------------------------------------------
         case KbcSys::AudioTone: {
-            stopMicRx(hal.i2c, hw_.micActive);
             const int32_t hz = asInt(arg(0));
             const int32_t ms = argc >= 2 ? asInt(arg(1)) : 80;
             const int32_t vol = argc >= 3 ? asInt(arg(2)) : (hal.audio.ready() ? hal.audio.volume() : 65);
@@ -358,51 +253,19 @@ Value KraxVm::dispatchHardware(ui::UiHost& host, uint16_t sysId, const Value* ar
             if (!hal.audio.ready()) {
                 if (!hal.audio.begin(hal.i2c, vClamp)) return Value::boolean(false);
             }
-            hw_.audioAcquired = true;
             const uint16_t fClamp = static_cast<uint16_t>(hz < 120 ? 120 : (hz > 12000 ? 12000 : hz));
             const uint16_t dClamp = static_cast<uint16_t>(ms < 10 ? 10 : (ms > 500 ? 500 : ms));
             return Value::boolean(hal.audio.playTone(fClamp, dClamp, vClamp));
         }
         case KbcSys::AudioStop:
-            hal.audio.end();
-            hw_.audioAcquired = false;
+            if (hal.audio.ready()) hal.audio.end();
             return Value::nil();
-        case KbcSys::MicStart: {
-            if (hal.audio.ready()) {
-                hal.audio.end();
-                hw_.audioAcquired = false;
-            }
-            if (hw_.micActive) return Value::boolean(true);
-            if (!hal.probes.es8311) return Value::boolean(false);
-            hw_.micActive = startMicRx(hal.i2c);
-            return Value::boolean(hw_.micActive);
-        }
-        case KbcSys::MicLevel: {
-            if (!hw_.micActive) return Value::floating(-60.0f);
-            int16_t buf[128]{};
-            size_t bytesRead = 0;
-            if (i2s_read(kMicI2sPort, buf, sizeof(buf), &bytesRead, pdMS_TO_TICKS(8)) != ESP_OK ||
-                bytesRead < sizeof(int16_t) * 16) {
-                return Value::floating(-60.0f);
-            }
-            const size_t n = bytesRead / sizeof(int16_t);
-            int32_t sum = 0;
-            for (size_t i = 0; i < n; ++i) sum += buf[i];
-            const float mean = static_cast<float>(sum) / static_cast<float>(n);
-            float sq = 0.0f;
-            for (size_t i = 0; i < n; ++i) {
-                const float d = static_cast<float>(buf[i]) - mean;
-                sq += d * d;
-            }
-            const float rms = sqrtf(sq / static_cast<float>(n));
-            if (rms <= 1.0f) return Value::floating(-60.0f);
-            float db = 20.0f * log10f(rms / 32768.0f);
-            if (db < -60.0f) db = -60.0f;
-            if (db > 0.0f) db = 0.0f;
-            return Value::floating(db);
-        }
+        case KbcSys::MicStart:
+            return Value::boolean(hal.audio.beginMic(hal.i2c));
+        case KbcSys::MicLevel:
+            return Value::floating(hal.audio.micLevel());
         case KbcSys::MicStop:
-            stopMicRx(hal.i2c, hw_.micActive);
+            if (hal.audio.micReady()) hal.audio.end();
             return Value::nil();
 
         // ---------------------------------------------------------------------
@@ -447,32 +310,15 @@ Value KraxVm::dispatchHardware(ui::UiHost& host, uint16_t sysId, const Value* ar
         // ---------------------------------------------------------------------
         // IMU BMI270 (0x0030..0x0038)
         // ---------------------------------------------------------------------
-        case KbcSys::ImuOk:
-            return Value::boolean(ensureImuSample(hw_, hal.i2c, host.nowMs()));
-        case KbcSys::ImuAx:
-            ensureImuSample(hw_, hal.i2c, host.nowMs());
-            return Value::floating(hw_.imuSample.ax);
-        case KbcSys::ImuAy:
-            ensureImuSample(hw_, hal.i2c, host.nowMs());
-            return Value::floating(hw_.imuSample.ay);
-        case KbcSys::ImuAz:
-            ensureImuSample(hw_, hal.i2c, host.nowMs());
-            return Value::floating(hw_.imuSample.az);
-        case KbcSys::ImuPitch:
-            ensureImuSample(hw_, hal.i2c, host.nowMs());
-            return Value::floating(hw_.imuSample.pitchDeg);
-        case KbcSys::ImuRoll:
-            ensureImuSample(hw_, hal.i2c, host.nowMs());
-            return Value::floating(hw_.imuSample.rollDeg);
-        case KbcSys::ImuGx:
-            ensureImuSample(hw_, hal.i2c, host.nowMs());
-            return Value::floating(hw_.imuSample.gx);
-        case KbcSys::ImuGy:
-            ensureImuSample(hw_, hal.i2c, host.nowMs());
-            return Value::floating(hw_.imuSample.gy);
-        case KbcSys::ImuGz:
-            ensureImuSample(hw_, hal.i2c, host.nowMs());
-            return Value::floating(hw_.imuSample.gz);
+        case KbcSys::ImuOk:    return Value::boolean(hw_.imu.get(hal.i2c) != nullptr);
+        case KbcSys::ImuAx:    return imuAxis(&ImuSample::ax);
+        case KbcSys::ImuAy:    return imuAxis(&ImuSample::ay);
+        case KbcSys::ImuAz:    return imuAxis(&ImuSample::az);
+        case KbcSys::ImuPitch: return imuAxis(&ImuSample::pitchDeg);
+        case KbcSys::ImuRoll:  return imuAxis(&ImuSample::rollDeg);
+        case KbcSys::ImuGx:    return imuAxis(&ImuSample::gx);
+        case KbcSys::ImuGy:    return imuAxis(&ImuSample::gy);
+        case KbcSys::ImuGz:    return imuAxis(&ImuSample::gz);
 
         // ---------------------------------------------------------------------
         // Power (0x003A..0x003D)

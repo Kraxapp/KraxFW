@@ -144,7 +144,8 @@ void selReboot(void* context, ui::UiHost& host) {
 void readSleep(const void*, ui::FormRowState& out) { out.tag = "G0 WAKE"; }
 void selSleep(void* context, ui::UiHost& host) {
     const auto& ctx = *static_cast<const SettingsCtx*>(context);
-    if (ctx.svc->settings.deepSleep() != Error::None) host.toast("Save failed - sleep cancelled", ToastTone::Err);
+    const auto err = ctx.svc->settings.deepSleep();
+    if (err != Error::None) host.toast(SettingsService::sleepError(err), ToastTone::Err);
 }
 
 const ui::FormRowDef kRows[] = {
@@ -181,7 +182,12 @@ void SettingsModule::openThemePicker(ui::UiHost& host) {
 }
 
 bool SettingsModule::statusChip(const ui::UiHost& host, char* out, size_t maxLen, uint16_t& outColor) const {
-    if (!themePicker_) return false;
+    if (!themePicker_) {
+        if (!host.services().settings.temporary()) return false;
+        outColor = host.theme().warn;
+        snprintf(out, maxLen, "TEMP");
+        return true;
+    }
     outColor = host.theme().accentBright;
     snprintf(out, maxLen, "TRY %u/%u",
              static_cast<unsigned>(previewIdx_ + 1),

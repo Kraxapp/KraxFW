@@ -15,6 +15,8 @@ enum class Error : uint8_t {
     NoSpace,
     CorruptData,
     Unsupported,
+    WakeHeld,
+    WakeUnavailable,
 };
 
 template <typename T>

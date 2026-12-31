@@ -7,55 +7,18 @@ import json
 from pathlib import Path
 import secrets
 import subprocess
+import sys
 import time
 import zlib
 
 import serial
 
 
-class Board:
-    def __init__(self, port):
-        self.port = port
-        self.uid = None
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from usb_link import Link
 
-    def request(self, op, *, error=None, **args):
-        if self.uid:
-            args.setdefault("target", self.uid)
-        line = json.dumps(dict(v=1, op=op, **args), separators=(",", ":"))
-        self.port.write((line + "\n").encode())
-        end = time.monotonic() + 6
-        buf = b""
-        while time.monotonic() < end:
-            buf += self.port.readline()
-            if not buf.endswith(b"\n"):
-                continue
-            raw, buf = buf.strip(), b""
-            if not raw.startswith(b"{"):
-                continue
-            try:
-                reply = json.loads(raw)
-            except ValueError:
-                continue
-            if reply.get("v") != 1 or reply.get("op", op) != op or "ok" not in reply:
-                continue
-            if reply.get("error") != error or reply["ok"] != (error is None):
-                raise RuntimeError(f'{op} expected {error or "ok"}, got {reply.get("error", "ok")}')
-            return reply
-        raise TimeoutError(op)
 
-    def catalog(self):
-        files = {}
-        while True:
-            page = self.request("addon_list", offset=len(files))
-            assert page["offset"] == len(files)
-            for item in page["addons"]:
-                assert item["slug"] not in files
-                files[item["slug"]] = (item["size"], item["crc32"])
-            if not page["has_more"]:
-                assert page["total"] == len(files)
-                return files
-            assert page["addons"]
-
+class Board(Link):
     def upload(self, slug, fixture, failure=None):
         data = bytearray(base64.b64decode(fixture["bytes"]))
         if failure == "invalid_kbc":

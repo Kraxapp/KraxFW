@@ -24,7 +24,7 @@ public:
     uint8_t style() const { return style_; }
     bool expanded() const { return expanded_; }
     uint8_t visibleRows() const {
-        return style_ == 0 && !expanded_ ? 5 : 4;
+        return style_ == 1 || style_ == 3 ? 4 : static_cast<uint8_t>(kCategoryCount);
     }
     uint8_t scrollOffset() const { return scrollOffset_; }
 
@@ -61,7 +61,7 @@ public:
             return false;
         }
 
-        // Shortcut G toggles the keycap grid in Krax mode or drawer in Orbit mode.
+        // Shortcut G toggles the keycap grid in Krax mode or drawer in Eclipse mode.
         if (e.type == KeyEventType::Press && e.code == KeyCode::Char && (e.ch == 'g' || e.ch == 'G')) {
             if (style_ == 0 || style_ == 3) {
                 expanded_ = !expanded_;
@@ -92,7 +92,7 @@ public:
                 else if (e.isUp()) nav_.move(0, -1);
                 else if (e.isDown()) nav_.move(0, 1);
             } else {
-                // Orbit scrollable drawer list
+                // Eclipse drawer
                 if (e.isUp() || e.isLeft()) stepItem(-1);
                 else if (e.isDown() || e.isRight() || e.code == KeyCode::Tab) stepItem(1);
             }
@@ -101,7 +101,7 @@ public:
         }
 
         if (style_ == 3 && !expanded_) {
-            // Orbit hero carousel: Left/Right rotates, Down opens the scrollable list drawer.
+            // Eclipse carousel: Left/Right rotates, Down opens the scrollable list drawer.
             if (e.isDown() && e.type == KeyEventType::Press) {
                 expanded_ = true;
                 lastStep_ = now;
@@ -115,8 +115,7 @@ public:
             return false;
         }
 
-        // Scrollable list (Krax list, Deck dock, Cyber HUD):
-        // Down scrolls down through every item; in Krax, Down past the last item reveals the 2x3 grid.
+        // In the default list, pressing Down after Add-ons reveals the grid.
         if (e.isDown()) {
             if (style_ == 0 && selected() + 1u >= kCategoryCount) {
                 if (e.type == KeyEventType::Press) {
@@ -162,7 +161,7 @@ public:
     }
 
 private:
-    static_assert(kCategoryCount == 6, "Six home categories (3x2 grid / scrollable list)");
+    static_assert(kCategoryCount == 6, "Six home categories (2x3 grid / list)");
 
     uint8_t target() const { return (style_ == 0 || style_ == 3) && expanded_ ? kLast : 0; }
 

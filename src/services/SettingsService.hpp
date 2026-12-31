@@ -23,10 +23,12 @@ public:
     void toggleLegendNav();
     void setLegendNav(bool on);
 
+    bool temporary() const { return hal_.settings.loadError() != Error::None; }
     Error resetDefaults();
     Error save();
     Error reboot();
     Error deepSleep();
+    static const char* sleepError(Error err);
 
 private:
     Hal& hal_;

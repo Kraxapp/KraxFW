@@ -1,7 +1,9 @@
 #include "app/AppKernel.hpp"
 #include "core/Logger.hpp"
 #include "core/BootHealth.hpp"
+#include "BoardConfig.hpp"
 #include <Arduino.h>
+#include <cstdio>
 
 // Reduce Arduino loopTask stack from 8 KB to 6 KB now that TLS/HTTPClient are gone
 // (matches Arduino.h / cores/esp32/main.cpp C++ linkage).
@@ -26,6 +28,10 @@ void setup() {
     if (!krax::finishStartup(g_bootOk)) {
         if (g_bootOk) g_kernel.toast("OTA not confirmed", krax::ToastTone::Err);
         else KRAX_LOGE("MAIN", "Kernel boot failed, halting loop");
+    } else if (krax::bootHealth().confirmedNow && !g_kernel.services().settings.temporary()) {
+        char status[48];
+        snprintf(status, sizeof(status), "KraxFW %s confirmed", krax::FirmwareInfo::kVersion);
+        g_kernel.toast(status, krax::ToastTone::Ok);
     }
 }
 

@@ -11,10 +11,11 @@ using ui::Layout;
 using ui::Theme;
 
 static_assert(HomeModel::kEdges[HomeModel::kLast] == Layout::kContentH);
-constexpr int16_t kListY = Layout::kPanel.y, kListStep = 20, kRowH = Layout::kRowH;
+constexpr int16_t kListY = Layout::kContentY + 3, kListStep = 17, kRowH = 15;
+constexpr ui::Rect kBytePose{16, 30, 76, 48};
 constexpr int16_t kGridY = 20, kGridStep = 34, kTileH = 30;
 static_assert(kGridY + ((kCategoryCount - 1) / 2) * kGridStep + kTileH <= Layout::kFooter.y);
-static_assert(kListY + 4 * kListStep + kRowH <= Layout::kFooter.y);
+static_assert(kListY + (kCategoryCount - 1) * kListStep + kRowH == Layout::kFooter.y - 3);
 
 uint16_t midpoint565(uint16_t a, uint16_t b) {
     constexpr uint16_t mask = 0xF7DE;
@@ -44,7 +45,7 @@ void drawByte(BandPainter& p, const Theme& t, uint8_t visibleRow, Category selCa
     const int dy = lift[frame];
     const auto ink = t.accent;
     const bool linked = st.usbConnected || st.btConnected;
-    const bool sleepy = st.batteryPct <= 20 && !st.charging;
+    const bool sleepy = st.lowBattery;
     const bool excited = linked && selCat == Category::Remote;
     const int16_t clawLift = (excited ? -3 : 0) + dy;
 
@@ -53,7 +54,7 @@ void drawByte(BandPainter& p, const Theme& t, uint8_t visibleRow, Category selCa
     p.fillRect(30, 59, 50, 18, ink);
     p.fillRect(38, 77, 34, 7, ink);
 
-    const int16_t gaze = static_cast<int16_t>(visibleRow > 4 ? 4 : visibleRow);
+    const int16_t gaze = static_cast<int16_t>(visibleRow);
     for (int side : {-1, 1}) {
         const auto block = [&](int dx, int y, int w, int h) {
             p.fillRect(55 + (side < 0 ? -dx - w : dx), y, w, h, ink);
@@ -119,37 +120,38 @@ void drawByte(BandPainter& p, const Theme& t, uint8_t visibleRow, Category selCa
     }
 }
 
-// Style 0a: Krax Pet + vertically scrollable 5-row list
-void drawKraxList(BandPainter& p, const Theme& t, uint8_t selected, uint8_t offset,
-                  const HomeStatus& st, uint8_t frame) {
-    const uint8_t visRow = static_cast<uint8_t>(selected >= offset ? selected - offset : 0);
-    ui::drawCard(p, t, {6, 20, 96, 98});
-    drawByte(p, t, visRow, kCategories[selected].id, st, frame);
-    p.drawTextMidCentered("Byte", 54, 108, t.accentBright, FontRole::Micro);
-    const bool linked = st.usbConnected || st.btConnected;
+// All six category shortcuts fit alongside Byte. Moving the cursor changes
+// only two rows and the face, so the list never needs to scroll.
+constexpr ui::Rect categoryRow(uint8_t index) {
+    return {106, static_cast<int16_t>(kListY + index * kListStep), 128, kRowH};
+}
 
-    constexpr uint8_t kVis = 5;
-    for (uint8_t v = 0; v < kVis; ++v) {
-        const uint8_t i = static_cast<uint8_t>(offset + v);
-        if (i >= kCategoryCount) break;
-        const int16_t y = static_cast<int16_t>(kListY + v * kListStep);
-        if (!p.intersects(y, kRowH)) continue;
-        const bool active = i == selected;
-        const char number[] = {static_cast<char>('1' + i), 0};
-        p.fillRoundRect(106, y, 124, kRowH, 6, active ? t.accent : t.surface);
-        if (active) {
-            p.drawTextMidRight("→", 222, static_cast<int16_t>(y + 9), t.onAccent, FontRole::Title);
-        }
-        p.drawTextMidLeft(number, 114, static_cast<int16_t>(y + 9),
-                          active ? t.onAccent : t.textDim, FontRole::Mono);
-        ui::drawCategoryIcon(p, kCategories[i].id, 132, y + 9, active ? t.onAccent : t.accentBright);
-        p.drawTextEllipsized(kCategories[i].title, 145, static_cast<int16_t>(y + 9), 58,
-                          active ? t.onAccent : t.textPrimary, active ? FontRole::Title : FontRole::Body);
-        if (!active && kCategories[i].id == Category::Remote && linked) {
-            p.fillCircle(219, static_cast<int16_t>(y + 9), 2, t.ok);
-        }
+void drawKraxRow(BandPainter& p, const Theme& t, uint8_t i, uint8_t selected, const HomeStatus& st) {
+    const auto row = categoryRow(i);
+    if (!p.intersects(row.y, row.h)) return;
+    const bool active = i == selected;
+    const auto y = row.midY();
+    const auto& cat = kCategories[i];
+    const char number[] = {static_cast<char>('1' + i), 0};
+    p.fillRoundRect(row.x, row.y, row.w, row.h, 5, active ? t.accent : t.surface);
+    p.drawTextMidLeft(number, 114, y, active ? t.onAccent : t.textDim, FontRole::Mono);
+    ui::drawCategoryIcon(p, cat.id, 132, y, active ? t.onAccent : t.accentBright);
+    p.drawTextEllipsized(cat.title, 145, y, 65, active ? t.onAccent : t.textPrimary,
+                         active ? FontRole::Title : FontRole::Body);
+    if (active) {
+        p.drawTextMidRight("→", 226, y, t.onAccent, FontRole::Title);
+    } else if (cat.id == Category::Remote && (st.usbConnected || st.btConnected)) {
+        p.fillCircle(222, y, 2, t.ok);
     }
-    ui::drawScrollbar(p, t, 234, kListY + 2, 95, kCategoryCount, kVis, offset, true);
+}
+
+void drawKraxList(BandPainter& p, const Theme& t, uint8_t selected, const HomeStatus& st, uint8_t frame,
+                  bool poseOnly) {
+    if (!poseOnly) ui::drawCard(p, t, {6, kListY, 96, 100});
+    drawByte(p, t, selected, kCategories[selected].id, st, frame);
+    if (poseOnly) return;
+    p.drawTextMidCentered("Byte", 54, 108, t.accentBright, FontRole::Micro);
+    for (uint8_t i = 0; i < kCategoryCount; ++i) drawKraxRow(p, t, i, selected, st);
 }
 
 // Style 0b: Krax balanced 2x3 Keycap Grid
@@ -176,15 +178,17 @@ void drawKraxGrid(BandPainter& p, const Theme& t, uint8_t selected, const HomeSt
 }
 
 // Style 1: Deck (Bento featured card + crisp right dock)
-void drawDeck(BandPainter& p, const Theme& t, uint8_t selected, uint8_t offset, const HomeStatus& st, int lift) {
+void drawDeck(BandPainter& p, const Theme& t, uint8_t selected, uint8_t offset, const HomeStatus& st, int lift, bool poseOnly) {
     const auto& cat = kCategories[selected];
     const ui::Rect hero{6, 21, 130, 95};
-    ui::drawCard(p, t, hero);
+    if (!poseOnly) ui::drawCard(p, t, hero);
 
     // Icon badge
     p.fillRoundRect(static_cast<int16_t>(hero.x + 10), static_cast<int16_t>(hero.y + 10), 32, 32, 9, t.accentSoft);
     ui::drawCategoryIcon(p, cat.id, static_cast<int16_t>(hero.x + 26),
                          static_cast<int16_t>(hero.y + 26 + lift), t.accentBright, 2);
+
+    if (poseOnly) return;
 
     // Dynamic count / status tag
     char tag[14];
@@ -222,7 +226,7 @@ void drawDeck(BandPainter& p, const Theme& t, uint8_t selected, uint8_t offset, 
 }
 
 // Style 2: Imprint (Swiss editorial hero card + giant Krax sigil + bottom icon dock)
-void drawImprint(BandPainter& p, const Theme& t, uint8_t selected, const HomeStatus& st, int lift) {
+void drawImprint(BandPainter& p, const Theme& t, uint8_t selected, const HomeStatus& st, int lift, bool poseOnly) {
     const auto& cat = kCategories[selected];
     const auto poster = Layout::kPanel;
     if (!p.intersects(poster.y, poster.h)) return;
@@ -231,6 +235,8 @@ void drawImprint(BandPainter& p, const Theme& t, uint8_t selected, const HomeSta
     // Oversized pixel emblem
     const uint16_t markCol = midpoint565(t.accent, midpoint565(t.accent, t.onAccent));
     ui::drawCategoryIcon(p, cat.id, 192, 66 + lift, markCol, 4);
+
+    if (poseOnly) return;
 
     // Top-left index counter (03 / 06) + live tag
     char idx[14];
@@ -262,7 +268,15 @@ void drawImprint(BandPainter& p, const Theme& t, uint8_t selected, const HomeSta
 }
 
 // Style 3a: Eclipse (Horizon arc + crisp centered typography + bottom 6-icon dock)
-void drawEclipseHero(BandPainter& p, const Theme& t, uint8_t selected, int lift) {
+constexpr int16_t eclipseCenter(uint8_t index) {
+    return static_cast<int16_t>(25 + index * 38);
+}
+
+void drawEclipseHero(BandPainter& p, const Theme& t, uint8_t selected, int lift, bool poseOnly) {
+    if (poseOnly) {
+        ui::drawCategoryIcon(p, kCategories[selected].id, eclipseCenter(selected), 100 + lift, t.onAccent);
+        return;
+    }
     ui::drawCard(p, t, Layout::kPanel);
     const int16_t cx = 120;
     // Decorative twin horizon arcs tucked cleanly beneath the headline (zero text overlap!)
@@ -282,10 +296,8 @@ void drawEclipseHero(BandPainter& p, const Theme& t, uint8_t selected, int lift)
 
     // Sleek 6-icon bottom dock (all categories immediately visible)
     const int16_t dockY = 100;
-    const int16_t step = 38;
-    const int16_t startX = static_cast<int16_t>(cx - ((kCategoryCount - 1) * step) / 2);
     for (uint8_t i = 0; i < kCategoryCount; ++i) {
-        const int16_t ix = static_cast<int16_t>(startX + i * step);
+        const int16_t ix = eclipseCenter(i);
         const bool active = i == selected;
         if (active) {
             p.fillRoundRect(static_cast<int16_t>(ix - 16), static_cast<int16_t>(dockY - 12),
@@ -329,27 +341,29 @@ void HomeView::paint(ui::DirtyCanvas& canvas, const ui::Theme& t, uint32_t now, 
 
     constexpr int shifts[] = {1, -2, -1, 0, 0};
     const int lift = shifts[reaction_.frame];
-    const auto paintBand = [&](int16_t y0, int16_t y1) {
-        canvas.renderBands(y0, y1, t.bg, [&](BandPainter& p) {
-            if (s == 1) drawDeck(p, t, sel, off, status, lift);
-            else if (s == 2) drawImprint(p, t, sel, status, lift);
-            else if (s == 3) {
-                if (expanded()) drawEclipseDrawer(p, t, sel, off, status);
-                else drawEclipseHero(p, t, sel, lift);
-            } else {
-                if (expanded()) drawKraxGrid(p, t, sel, status);
-                else drawKraxList(p, t, sel, off, status, reaction_.frame);
-            }
-        });
+    auto paint = [&](BandPainter& p) {
+        if (s == 1) drawDeck(p, t, sel, off, status, lift, poseOnly);
+        else if (s == 2) drawImprint(p, t, sel, status, lift, poseOnly);
+        else if (s == 3) {
+            if (expanded()) drawEclipseDrawer(p, t, sel, off, status);
+            else drawEclipseHero(p, t, sel, lift, poseOnly);
+        } else {
+            if (expanded()) drawKraxGrid(p, t, sel, status);
+            else drawKraxList(p, t, sel, status, reaction_.frame, poseOnly);
+        }
     };
-
+    // These insets cover the union of the resting and lifted poses. The
+    // clip also bounds the LCD transfer, not just the drawing operations.
     if (poseOnly && !expanded()) {
-        if (s == 0) paintBand(29, 78);
-        else if (s == 1) paintBand(29, 65);
-        else if (s == 2) paintBand(37, 95);
-        else paintBand(84, 118);
+        if (s == 0) canvas.render(kBytePose, t.surface, paint);
+        else if (s == 1) canvas.render({16, 31, 32, 32}, t.surface, paint);
+        else if (s == 2) canvas.render({164, 36, 56, 60}, t.accent, paint);
+        else canvas.render({static_cast<int16_t>(eclipseCenter(sel) - 8), 92, 16, 16}, t.accent, paint);
         return;
     }
+    const auto paintBand = [&](int16_t y0, int16_t y1) {
+        canvas.renderBands(y0, y1, t.bg, paint);
+    };
     if (!change.selectionOnly || s != 0) {
         paintBand(static_cast<int16_t>(Layout::kContentY + change.from),
                   static_cast<int16_t>(Layout::kContentY + change.to));
@@ -364,7 +378,14 @@ void HomeView::paint(ui::DirtyCanvas& canvas, const ui::Theme& t, uint32_t now, 
             paintBand(y, static_cast<int16_t>(y + kTileH));
         }
     } else {
-        paintBand(Layout::kContentY, static_cast<int16_t>(Layout::kContentY + Layout::kContentH));
+        canvas.render(kBytePose, t.surface, [&](BandPainter& p) {
+            drawByte(p, t, sel, kCategories[sel].id, status, reaction_.frame);
+        });
+        for (const auto i : {change.previous, sel}) {
+            canvas.render(categoryRow(i), t.bg, [&](BandPainter& p) {
+                drawKraxRow(p, t, i, sel, status);
+            });
+        }
     }
 }
 

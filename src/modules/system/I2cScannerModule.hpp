@@ -6,10 +6,13 @@
 
 namespace krax {
 
-// Borderless I2C bus scanner (Internal G8/G9 or Grove G2/G1), 5 visible rows.
+// Internal G8/G9 or Grove G2/G1, four visible rows.
 class I2cScannerModule final : public IModule {
 public:
     void onEnter(AppContext& ctx) override;
+    void onTick(AppContext& ctx, uint32_t nowMs) override;
+    void onExit(AppContext&) override { grove_.end(); }
+    int8_t scanRailPhase(uint32_t) const override { return running() ? scan_.progress() : -1; }
     ModuleResult onInput(AppContext& ctx, const KeyEvent& ev) override;
     void onRender(AppContext& ctx, ui::BandPainter& p) override;
 
@@ -18,11 +21,13 @@ public:
     const ui::KeyHint* footerHints(size_t& outCount) const override;
 
 private:
-    void runScan(AppContext& ctx);
+    bool running() const { return error_ == Error::None && !scan_.done(); }
+    void startScan(AppContext& ctx);
 
-    static constexpr size_t kMaxFound = 16;
-    uint8_t found_[kMaxFound]{};
-    size_t foundCount_ = 0;
+    I2cBus grove_;
+    I2cBus::Scan scan_{};
+    Error error_ = Error::None;
+    uint8_t restoreAddress_ = 0;
     bool useGrove_ = false;
     ListWindow list_{};
 };

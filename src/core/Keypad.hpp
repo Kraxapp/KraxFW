@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Types.hpp"
 #include <cstdint>
 
 namespace krax::keypad {
@@ -16,6 +17,34 @@ inline bool position(uint8_t raw, uint8_t& row, uint8_t& col) {
     col = static_cast<uint8_t>(r * 2u + c / 4u);
     return true;
 }
+
+// Inverse mapping for a release synthesized after a lost FIFO event.
+constexpr uint8_t releaseCode(uint8_t row, uint8_t col) {
+    return static_cast<uint8_t>((col / 2u) * 10u + (col % 2u) * 4u + row + 1u);
+}
+
+// The wake key must not type text or move the selection if it stays held.
+// Match its physical position even when Fn/Shift changes the logical key.
+class WakeFilter {
+public:
+    bool consume(const KeyEvent& ev, bool sleeping) {
+        if (sleeping && ev.isPressOrRepeat()) {
+            row_ = ev.row;
+            col_ = ev.col;
+            held_ = true;
+            return true;
+        }
+        if (held_ && ev.row == row_ && ev.col == col_) {
+            if (ev.type != KeyEventType::Repeat) held_ = false;
+            if (ev.type != KeyEventType::Press) return true;
+        }
+        return sleeping;
+    }
+
+private:
+    uint8_t row_ = 0, col_ = 0;
+    bool held_ = false;
+};
 
 // The absence of a retry must be explicit. A deadline of zero becomes
 // "in the future" for half the 32-bit uptime range.

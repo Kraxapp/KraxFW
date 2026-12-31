@@ -10,6 +10,9 @@ namespace krax {
 // A successful finish selects the next boot slot but does not reboot the MCU.
 class OtaSession {
 public:
+    // Only the confirmed boot can complete the update.
+    static constexpr uint8_t kVerifyProgress = 99;
+
     struct Receipt {
         const char* bootSlot = "";
         size_t bytes = 0;

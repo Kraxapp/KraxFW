@@ -15,15 +15,9 @@ uint8_t vmThemeIndex(const ui::UiHost& host);
 
 // Bridge hardware state owned per running VM instance (released on exit)
 struct VmHardware {
-    Imu imu;
-    bool imuAttempted = false;
-    uint32_t lastImuMs = 0;
-    ImuSample imuSample{};
-
+    ImuSampler imu;
     IrTx irTx;
     bool ledAcquired = false;
-    bool audioAcquired = false;
-    bool micActive = false;
 
     I2cBus groveBus;
     bool groveBusReady = false;

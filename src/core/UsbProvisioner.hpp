@@ -3,14 +3,15 @@
 #include "core/Types.hpp"
 #include "core/UsbProtocol.hpp"
 #include <FS.h>
-#include "services/ServiceHub.hpp"
 #include <cstddef>
 #include <cstdint>
 #include "core/OtaSession.hpp"
 
 namespace krax {
 
-/// Pure USB-C CDC NDJSON protocol v2 handler (WiFi config, LittleFS addons, and USB-OTA).
+struct ServiceHub;
+
+/// USB-C CDC NDJSON protocol v2 handler (WiFi config, LittleFS addons, and USB-OTA).
 class UsbProvisioner {
 public:
     using ToastFn = void (*)(const char* msg, ToastTone tone);
@@ -40,21 +41,21 @@ private:
     void handleAddonBegin(const char* line);
     void handleAddonChunk(char* line);
     void handleAddonCommit(const char* line, ToastFn onToast);
+    void handleAddonAbort(const char* line);
     void handleAddonDel(const char* line);
     void handleAddonRun(const char* line, OpenModuleFn onOpenModule);
 
     void handleOtaBegin(const char* line, ToastFn onToast);
-    void handleOtaChunk(char* line);
+    void handleOtaChunk(char* line, ToastFn onToast);
     void handleOtaCommit(const char* line, ToastFn onToast);
-    void handleOtaAbort();
+    void handleOtaAbort(ToastFn onToast);
+    void reportOtaError(const char* error, ToastFn onToast) const;
     void handleRebootBootloader();
 
-    bool ensureLittleFs();
     void cleanupAddonTmp();
 
     usb::Receiver rx_{};
     uint32_t lastTransferMs_ = 0;
-    bool fsReady_ = false;
 
     bool addonUploadOpen_ = false;
     File addonFile_;

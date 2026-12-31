@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/TextInput.hpp"
 #include "ui/Components.hpp"
 #include "ui/Screen.hpp"
 #include "vm/KraxVm.hpp"
@@ -23,20 +24,21 @@ public:
     bool statusChip(const ui::UiHost& host, char* out, size_t maxLen, uint16_t& outColor) const override;
     const ui::KeyHint* footerHints(size_t& outCount) const override;
 
-    // Queues an addon slug to run automatically when AddonsModule mounts (or on next tick).
-    static void prepareDebug(uint32_t session, uint16_t breakpoint);
+    // USB callbacks run on the kernel loop. Only the next launch needs to
+    // outlive the current screen.
+    static void requestAutoLaunch(const char* slug, uint32_t session, uint16_t breakpoint);
     static void handleDebug(const char* line);
-    static void requestAutoLaunch(const char* slug);
     static bool isRunning(const char* slug);
-    static bool isPaused() { return s_activeVm_ && s_activeVm_->debug.paused; }
-    static void notifyFilesChanged() { s_filesChanged_ = true; }
+    static bool isPaused();
+    static bool updatePending() { return mounted_ && mounted_->reloadPending_; }
+    static bool notifyInstalled(const char* slug, const uint8_t* bytes, size_t size);
+    static void notifyFilesChanged() { if (mounted_) mounted_->filesChanged_ = true; }
 
 private:
-    enum class View : uint8_t { List = 0, Inspect, Running };
+    enum class View : uint8_t { List = 0, Find, Inspect, Running };
 
     struct AddonFile {
-        char     slug[41];
-        uint32_t sizeBytes;
+        char slug[41];
     };
 
     struct RenderCtx {
@@ -49,11 +51,17 @@ private:
     static constexpr uint32_t kVmTickMs = 33;
     static constexpr uint32_t kBackHoldExitMs = 450;
 
-    void scanLittleFs(ui::UiHost& host);
+    void scanLittleFs(ui::UiHost& host, bool preserve = true);
+    void openSearch(ui::UiHost& host);
+    void editSearch(ui::UiHost& host, const ui::InputAction& action);
+    void updateMatches(ui::UiHost& host);
+    void drawSearch(ui::BandPainter& painter, const ui::Theme& theme) const;
     void inspectSelected();
     void loadKbcMeta(const char* slug);
     void deleteSelected(ui::UiHost& host);
-    bool launchVm(ui::UiHost& host, const char* slug);
+    bool launchVm(ui::UiHost& host, const char* slug, uint32_t session = 0,
+                  uint16_t breakpoint = vm::kKbcInvalidFunc);
+    void reloadVm(ui::UiHost& host);
     void stopVm(ui::UiHost& host, bool showToast = true);
     void tryAutoLaunch(ui::UiHost& host);
 
@@ -66,10 +74,23 @@ private:
     ui::ListView list_{};
     View         view_ = View::List;
 
+    struct Search {
+        TextInput<40> input;
+        static constexpr size_t kPreviewRows = 3;
+        AddonFile preview[kPreviewRows]{};
+        size_t matches = 0;
+        uint32_t editedAt = 0;
+        bool pending = false;
+        bool failed = false;
+    } search_{};
+    char filter_[41]{};
+    char filterTitle_[52]{};
+
     char         kbcTitle_[40]{};
     char         kbcDesc_[48]{};
     char         kbcPerms_[44]{};
-    char         kbcStats_[32]{};
+    char         kbcStats_[40]{};
+    size_t       kbcSizeBytes_ = 0;
     bool         kbcValid_ = false;
     bool         kbcRawKeys_ = false;
 
@@ -83,11 +104,18 @@ private:
     bool         pausedSnap_ = false;
     bool         launchedFromUsb_ = false;
 
-    static inline bool s_filesChanged_ = false;
-    static char        s_autoSlug[41];
-    static vm::KraxVm* s_activeVm_;
-    static uint32_t    s_pendingSession_;
-    static uint16_t    s_pendingBreakpoint_;
+    bool filesChanged_ = false;
+    bool reloadPending_ = false;
+    bool reloadSnap_ = false;
+    static inline AddonsModule* mounted_ = nullptr;
+    static vm::KraxVm* runningVm() { return mounted_ ? mounted_->vm_.get() : nullptr; }
+
+    struct LaunchRequest {
+        char slug[41]{};
+        uint32_t session = 0;
+        uint16_t breakpoint = vm::kKbcInvalidFunc;
+    };
+    static LaunchRequest next_;
 };
 
 static_assert(sizeof(AddonsModule) <= 3500, "AddonsModule must fit in ScreenModuleAdapter arena");

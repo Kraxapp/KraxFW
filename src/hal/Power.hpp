@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/PowerMath.hpp"
+#include "core/Types.hpp"
 #include <cstdint>
 
 namespace krax {
@@ -19,6 +20,7 @@ public:
     PowerState state() const { return data_.state; }
 
     void resetMinMax();
+    Error armWakeButton();
     void enterDeepSleep();
     void reboot();
 
@@ -27,6 +29,7 @@ private:
 
     PowerTelemetry data_{};
     power_math::EmaFilter<3> ema_;
+    bool sampled_ = false;
     uint32_t lastSampleMs_ = 0;
     uint32_t windowStartMs_ = 0;
     uint16_t baselineMv_ = 0;

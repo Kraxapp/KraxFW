@@ -26,19 +26,7 @@ void drawEditor(ui::BandPainter& p, const ui::Theme& t, const char* text, unsign
     ui::drawCard(p, t, {6, 20, 228, 20});
     p.drawTextMidLeft("QR text", 14, 30, t.textPrimary, FontRole::Title);
     ui::drawBadge(p, t, 226, 30, count, t.accentBright, t.surfaceHi);
-    if (p.intersects(field.y, field.h)) {
-        ui::drawCard(p, t, field);
-        p.drawRoundRect(field, 6, t.accentBright);
-        char prefix[65]{};
-        memcpy(prefix, text, cursor);
-        const char* tail = prefix;
-        while (*tail && p.textWidth(tail, FontRole::Mono) > field.w - 24) ++tail;
-        const int16_t caretX = 15 + p.textWidth(tail, FontRole::Mono);
-        p.drawTextMidLeft(tail, 14, field.midY(), t.textPrimary, FontRole::Mono);
-        p.fillRect(caretX, field.midY() - 6, 2, 12, t.accentBright);
-        const int16_t right = field.right() - caretX - 10;
-        if (right > 5) p.drawTextEllipsized(text + cursor, caretX + 3, field.midY(), right, t.textPrimary, FontRole::Mono);
-    }
+    ui::drawInputField(p, t, field, text, cursor);
     ui::drawCard(p, t, {6, 76, 228, 42});
     p.drawTextMidLeft("Fn + arrows to move cursor", 14, 87, t.textSecondary, FontRole::Micro);
     p.drawTextEllipsized(*text ? text : "(empty)", 14, 104, 212, t.textPrimary, FontRole::Body);

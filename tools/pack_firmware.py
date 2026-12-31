@@ -4,9 +4,11 @@ Reads only the four flash artifacts, the ELF, version header and notices.
 No device access, credentials, publication or network calls.
 """
 import argparse
+from functools import reduce
 import hashlib
 import io
 import json
+from operator import xor
 import os
 from pathlib import Path
 import re
@@ -48,8 +50,28 @@ def check_esp(data, name):
     if (len(data) < 64 or data[0] != 0xe9 or not 1 <= data[1] <= 16 or
             data[12:14] != b"\x09\x00" or data[23] != 1):
         raise ValueError(f"{name} is not a hashed ESP32-S3 image")
-    if hashlib.sha256(data[:-32]).digest() != data[-32:]:
+    # This project emits the ESP-IDF image header, aligned load segments,
+    # zero padding through byte 14 of a 16-byte row, XOR, then SHA-256.
+    payload = memoryview(data)[:-32]
+    if hashlib.sha256(payload).digest() != data[-32:]:
         raise ValueError(f"{name} has a corrupt image digest")
+    cursor, checksum = 24, 0xef
+    for index in range(data[1]):
+        if cursor + 8 > len(payload):
+            raise ValueError(f"{name} has a truncated segment header")
+        length = struct.unpack_from("<I", payload, cursor + 4)[0]
+        cursor += 8
+        end = cursor + length
+        if length % 4 or end >= len(payload):
+            raise ValueError(f"{name} has an invalid segment length")
+        if index == 0 and name == "firmware.bin" and end < 352:
+            raise ValueError("KraxFW descriptor is outside the first segment")
+        checksum = reduce(xor, payload[cursor:end], checksum)
+        cursor = end
+    if len(payload) != (cursor // 16 + 1) * 16 or any(payload[cursor:-1]):
+        raise ValueError(f"{name} has invalid image padding")
+    if checksum != payload[-1]:
+        raise ValueError(f"{name} has a corrupt ESP checksum")
 
 
 def check_partitions(data):
@@ -66,8 +88,10 @@ def check_application(image, elf_sha, version):
     check_esp(image, "firmware.bin")
     if struct.unpack_from("<I", image, 32)[0] != 0xabcd5432:
         raise ValueError("Missing ESP application descriptor")
-    if image[176:208].hex() != elf_sha:
+    if not any(image[176:208]) or image[176:208].hex() != elf_sha:
         raise ValueError("ELF differs from the application build")
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9][0-9A-Za-z.+-]{0,30}", version):
+        raise ValueError("Invalid KraxFW version")
     expected = struct.pack("<8s16s32s8x", b"KRAXFW\x01", BOARD.encode(), version.encode())
     if image[288:352] != expected:
         raise ValueError("Missing or stale KraxFW descriptor at offset 288")
@@ -115,6 +139,9 @@ def make_archive(parts, elf_sha, version):
 Проверьте размер и SHA-256 по manifest.json до записи. После перезагрузки
 сверьте версию, elf_sha256 и состояние загрузки через USB hello.
 В меню I → 4 видны активный слот и причина последней перезагрузки.
+В репозитории есть tools/usb_update.py для плат с KraxFW 0.2.3 и выше.
+Скрипт принимает этот ZIP и порт. Запись включается отдельно флагом
+--apply и доступна только при переходе на более новую версию.
 
 Полная установка через G0 меняет загрузчик и выбор слота. Используйте
 только файлы из этого архива и сохраните нужные данные до установки.

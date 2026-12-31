@@ -1,6 +1,7 @@
 #include "WifiCredsStore.hpp"
 #include "BoardConfig.hpp"
 #include "core/SettingsCodec.hpp"
+#include <cstdio>
 #include <cstring>
 #include <nvs.h>
 

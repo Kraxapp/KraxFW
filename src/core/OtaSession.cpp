@@ -106,8 +106,7 @@ void OtaSession::cancel() { state_.reset(); }
 size_t OtaSession::received() const { return state_ ? state_->received : 0; }
 
 uint8_t OtaSession::progress() const {
-    // Only the verified reboot is completion.
-    return state_ ? static_cast<uint8_t>(state_->received * 99u / state_->expected) : 0;
+    return state_ ? static_cast<uint8_t>(state_->received * kVerifyProgress / state_->expected) : 0;
 }
 
 } // namespace krax

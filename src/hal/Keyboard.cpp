@@ -21,6 +21,8 @@ constexpr uint8_t kRegDebounceDis2 = 0x2A;
 constexpr uint8_t kRegDebounceDis3 = 0x2B;
 
 constexpr uint8_t kCfgKeIen      = 0x01;
+// TI TCA8418 section 8.6.4 requires both OVF_M and OVR_FLOW_IEN.
+constexpr uint8_t kCfgOverflow   = (1u << 5) | (1u << 3);
 constexpr uint8_t kIntKeyEvent   = 0x01;
 constexpr uint8_t kIntOverflow   = 0x08;
 } // namespace tca
@@ -137,13 +139,21 @@ bool Keyboard::configureTca() {
         if (!ev.value) break;
     }
 
-    // Clear all pending interrupts, then enable key event IRQ only
+    // Clear stale interrupts and enable key events and overflow.
     if (bus_->writeReg8(I2cAddr::kTca8418, tca::kRegIntStat, 0xFF) != Error::None) return false;
-    return bus_->writeReg8(I2cAddr::kTca8418, tca::kRegCfg, tca::kCfgKeIen) == Error::None;
+    return bus_->writeReg8(I2cAddr::kTca8418, tca::kRegCfg, tca::kCfgKeIen | tca::kCfgOverflow) == Error::None;
 }
 
 bool Keyboard::begin(I2cBus& bus) {
     bus_ = &bus;
+    retry_.reset();
+    queue_ = {};
+    irqFlag_ = discardFifo_ = false;
+    overflowCount_ = busErrorCount_ = 0;
+    memset(held_, 0, sizeof(held_));
+    heldCount_ = mods_ = 0;
+    repeatActive_ = capsLock_ = false;
+
     pinMode(BoardPins::kBtnG0, INPUT_PULLUP);
     g0StablePressed_ = (digitalRead(BoardPins::kBtnG0) == LOW);
     g0LastSample_ = g0StablePressed_;
@@ -152,6 +162,7 @@ bool Keyboard::begin(I2cBus& bus) {
     pinMode(BoardPins::kKbInt, INPUT_PULLUP);
     attachInterruptArg(digitalPinToInterrupt(BoardPins::kKbInt), isrHandler, this, FALLING);
     ready_ = configureTca();
+    if (ready_) irqFlag_ = true;
     if (!ready_) {
         retry_.fail(millis(), true);
         KRAX_LOGW("KB", "Keyboard unavailable, retrying");
@@ -159,70 +170,90 @@ bool Keyboard::begin(I2cBus& bus) {
     return ready_;
 }
 
-void Keyboard::resetMatrix() {
-    memset(held_, 0, sizeof(held_));
-    heldCount_ = 0;
+void Keyboard::releaseMatrix() {
     repeatActive_ = false;
-    updateModifiers();
+    // Keep Fn/Shift active while releasing their keys, then release modifiers.
+    // Otherwise a lost Fn+Esc release could still trigger a long-press action.
+    for (unsigned modifiers = 0; modifiers < 2 && heldCount_; ++modifiers) {
+        for (uint8_t row = 0; row < kRows; ++row) {
+            for (uint8_t col = 0; col < kCols; ++col) {
+                if (held_[row][col] && isModifierCell(row, col) == (modifiers != 0)) {
+                    handleMatrixEdge(row, col, false, keypad::releaseCode(row, col), 0);
+                }
+            }
+        }
+    }
 }
 
 void Keyboard::busFault(uint32_t nowMs) {
     ++busErrorCount_;
-    repeatActive_ = false;
+    // A read can consume a hardware FIFO entry even if its reply never arrives.
+    releaseMatrix();
+    discardFifo_ = true;
     irqFlag_ = true;
     retry_.fail(nowMs);
-    if (retry_.needsInit()) {
-        resetMatrix();
-        ready_ = false;
-    }
+    if (retry_.needsInit()) ready_ = false;
 }
 
 void Keyboard::poll(uint32_t nowMs) {
     pollBtnG0(nowMs);
     if (!bus_ || retry_.waiting(nowMs)) return;
     if (!ready_) {
-        ready_ = configureTca();
+        ready_ = bus_->retryBegin() && configureTca();
         if (!ready_) {
             ++busErrorCount_;
             retry_.fail(nowMs, true);
             return;
         }
         retry_.reset();
+        discardFifo_ = false;
+        irqFlag_ = true;
         KRAX_LOGI("KB", "Keyboard recovered");
     }
 
-    if (irqFlag_ || digitalRead(BoardPins::kKbInt) == LOW) {
-        irqFlag_ = false;
-        const auto statRes = bus_->readReg8(I2cAddr::kTca8418, tca::kRegIntStat);
-        if (!statRes.ok()) return busFault(nowMs);
-        if (statRes.value & tca::kIntOverflow) {
-            ++overflowCount_;
-            resetMatrix();
-            if (bus_->writeReg8(I2cAddr::kTca8418, tca::kRegIntStat, tca::kIntOverflow) != Error::None) {
-                return busFault(nowMs);
-            }
-        }
-
-        // Drain the entire 10-byte hardware FIFO (capped at 12 reads)
-        for (uint8_t i = 0; i < 12; ++i) {
-            const auto ev = bus_->readReg8(I2cAddr::kTca8418, tca::kRegKeyEventA);
-            if (!ev.ok()) return busFault(nowMs);
-            if (ev.value == 0) {
-                break;
-            }
-            processFifoByte(ev.value, nowMs);
-        }
-
-        // Preserve IRQ edges that arrived during the drain.
-        if (bus_->writeReg8(I2cAddr::kTca8418, tca::kRegIntStat, tca::kIntKeyEvent) != Error::None) {
-            return busFault(nowMs);
-        }
-        const auto verify = bus_->readReg8(I2cAddr::kTca8418, tca::kRegIntStat);
-        if (!verify.ok()) return busFault(nowMs);
-        if (verify.value & tca::kIntKeyEvent) irqFlag_ = true;
-        retry_.reset();
-    }
+    if (irqFlag_ || digitalRead(BoardPins::kKbInt) == LOW) drainFifo(nowMs);
     if (!queue_.full()) pollRepeat(nowMs);
+}
+
+void Keyboard::drainFifo(uint32_t nowMs) {
+    irqFlag_ = false;
+    const auto status = bus_->readReg8(I2cAddr::kTca8418, tca::kRegIntStat);
+    if (!status.ok()) return busFault(nowMs);
+
+    // Stage at most one FIFO. Do not send partial or overwritten chords to the UI.
+    uint8_t events[10];
+    uint8_t count = 0;
+    while (count < sizeof(events)) {
+        const auto ev = bus_->readReg8(I2cAddr::kTca8418, tca::kRegKeyEventA);
+        if (!ev.ok()) return busFault(nowMs);
+        if (!ev.value) break;
+        events[count++] = ev.value;
+    }
+
+    const uint8_t ack = tca::kIntKeyEvent | (status.value & tca::kIntOverflow);
+    if (bus_->writeReg8(I2cAddr::kTca8418, tca::kRegIntStat, ack) != Error::None) {
+        return busFault(nowMs);
+    }
+    const auto verify = bus_->readReg8(I2cAddr::kTca8418, tca::kRegIntStat);
+    if (!verify.ok()) return busFault(nowMs);
+    // An event may have arrived after the empty FIFO read but before the
+    // write-one-to-clear. INT_STAT alone can no longer tell us about it.
+    const auto pending = bus_->readReg8(I2cAddr::kTca8418, tca::kRegKeyLckEc);
+    if (!pending.ok()) return busFault(nowMs);
+    if ((verify.value & tca::kIntKeyEvent) || (pending.value & 0x0F)) irqFlag_ = true;
+
+    retry_.reset();
+    if ((status.value | verify.value) & tca::kIntOverflow) {
+        ++overflowCount_;
+        releaseMatrix();
+        // Reinitialization clears any remaining events from the corrupt batch.
+        ready_ = false;
+        return;
+    }
+    if (!discardFifo_) {
+        for (uint8_t i = 0; i < count; ++i) processFifoByte(events[i], nowMs);
+    }
+    discardFifo_ = false;
 }
 
 void Keyboard::processFifoByte(uint8_t raw, uint32_t nowMs) {

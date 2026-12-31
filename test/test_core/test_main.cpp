@@ -179,13 +179,13 @@ static void testNavModel() {
 static void testHome() {
     HomeModel h;
     assert(h.style() == 0 && !h.expanded() && h.selected() == 0 && h.scrollOffset() == 0 && !h.due(500));
-    // Scroll down through all 6 items in Krax list (5 visible rows)
+    // The default list keeps all six numeric shortcuts in view.
     for (int i = 1; i < 6; ++i) {
         assert(!h.input({KeyCode::Down}, 500 + i));
         assert(h.selected() == i);
         h.take(500 + i, false);
     }
-    assert(h.scrollOffset() == 1); // 6th item scrolled into view
+    assert(h.visibleRows() == 6 && h.scrollOffset() == 0);
     // Down past last item reveals the balanced 2x3 grid
     assert(!h.input({KeyCode::Down}, 520) && h.expanded());
     assert(!h.input({KeyCode::Down, KeyEventType::Repeat}, 521));
@@ -216,9 +216,9 @@ static void testHome() {
             h.input({KeyCode::Back}, 20010);
             assert(!h.expanded());
         } else {
-            // Scroll to item 5 and ensure scroll offset advances
+            // Only the four-row Deck needs to scroll.
             for (int i = 0; i < 5; ++i) h.input({KeyCode::Down}, 20000 + i);
-            assert(h.selected() == 5 && h.scrollOffset() >= 1);
+            assert(h.selected() == 5 && h.scrollOffset() == (s == 1 ? 2 : 0));
         }
     }
 

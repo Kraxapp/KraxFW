@@ -20,39 +20,8 @@ jobs:
       - name: Check KbcFormat.hpp sync with krax-lang/isa.ts
         run: node --experimental-strip-types lang/scripts/gen-kbc-format.mjs --out src/vm/KbcFormat.hpp --check
 
-      - name: Compile and run native core unit tests
-        run: |
-          g++ -std=gnu++17 -Wall -Wextra -Werror -Isrc \
-            src/core/DeviceClassifier.cpp \
-            test/test_core/test_main.cpp \
-            -o /tmp/test_core
-          /tmp/test_core
-
-      - name: Test compiler and firmware runtime together
-        run: |
-          npm --prefix lang test
-          g++ -std=gnu++17 -Wall -Wextra -Werror -Isrc -Iinclude \
-            -fsanitize=address,undefined -fno-omit-frame-pointer \
-            test/test_runtime/test_main.cpp -o /tmp/test_runtime
-          node --experimental-strip-types test/test_runtime/fixtures.mjs /tmp/test_runtime
-
-      - name: Test font coverage and bounded text measurement
-        run: |
-          g++ -std=gnu++17 -Wall -Wextra -Werror -Isrc \
-            -fsanitize=address,undefined -fno-omit-frame-pointer \
-            src/ui/SmoothFonts.cpp src/ui/FontLookup.cpp test/host/fonts.cpp -o /tmp/test_fonts
-          UBSAN_OPTIONS=halt_on_error=1 /tmp/test_fonts
-
-      - name: Test boot confirmation and interrupted updates
-        env:
-          UBSAN_OPTIONS: halt_on_error=1
-        run: |
-          for pair in OtaSession:main BootHealth:boot; do
-            g++ -std=gnu++17 -Wall -Wextra -Werror -Isrc -Iinclude -Itest/host/ota/sdk \
-              -fsanitize=address,undefined -fno-omit-frame-pointer \
-              src/core/${pair%:*}.cpp test/host/ota/${pair#*:}.cpp -o /tmp/test_ota
-            /tmp/test_ota
-          done
+      - name: Test compiler and preview
+        run: npm --prefix lang test
 
       - uses: actions/setup-python@v5
         with:
@@ -65,20 +34,16 @@ jobs:
           key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
 
       - name: Install PlatformIO
-        run: pip install --upgrade platformio
+        run: python -m pip install platformio==6.2.0
 
       - name: Build firmware (cardputer-adv)
         run: |
           pio run -e cardputer-adv
           python test/host/check_image.py
+          python test/host/check_update.py
 
-      - name: Compare native KraxVM and preview using the board QR encoder
+      - name: Test core, peripherals, USB, VM and display with sanitizers
         run: |
-          D="$RUNNER_TEMP"
-          lgfx=.pio/libdeps/cardputer-adv/LovyanGFX/src
-          gcc -std=gnu17 -fsanitize=address,undefined -fno-omit-frame-pointer -c "$lgfx/lgfx/utility/lgfx_qrcode.c" -o "$D/qr.o"
-          g++ -std=gnu++17 -Wall -Wextra -Werror -Itest/host/vm/stub -Isrc -Iinclude -I"$lgfx" -DKRAX_LOG_LEVEL=0 \
-            -fsanitize=address,undefined -fno-omit-frame-pointer \
-            src/vm/KraxVm.cpp src/vm/KraxVmBuiltins.cpp src/vm/KraxVmDrawing.cpp \
-            src/vm/KraxVmFiles.cpp src/vm/KraxVmMath.cpp test/host/vm/main.cpp "$D/qr.o" -o "$D/vm"
-          UBSAN_OPTIONS=halt_on_error=1 node --experimental-strip-types test/host/vm/fixtures.mjs "$D/vm"
+          cmake -S test/host -B "$RUNNER_TEMP/native" -DCMAKE_BUILD_TYPE=Debug
+          cmake --build "$RUNNER_TEMP/native" --parallel 3
+          ctest --test-dir "$RUNNER_TEMP/native" --output-on-failure --no-tests=error

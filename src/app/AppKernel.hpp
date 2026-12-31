@@ -55,6 +55,11 @@ public:
     const ServiceHub& services() const override { return services_; }
 
 private:
+    void pollKeyboard();
+    void updateTimers(uint32_t nowMs);
+    void updateStatus(uint32_t nowMs);
+    void tickModule(uint32_t nowMs);
+    uint32_t pollDelayMs(uint32_t nowMs) const;
     void handleEvent(const KeyEvent& rawEv);
     bool handleMenuKey(const KeyEvent& ev, bool home);
     void wakeDisplay();
@@ -66,8 +71,11 @@ private:
     void popNavigation();
 
     void flushPendingConfig(bool notify);
+    void renderStatus(const NavEntry& top, uint32_t nowMs, bool updating);
+    void renderFooter(const NavEntry& top, uint32_t nowMs, bool updating);
     void renderDirty(uint32_t nowMs);
     void updateIdleDimmer(uint32_t nowMs);
+    void dismissToast();
     void showToastInternal(const char* msg, ToastTone tone);
 
     static const ui::Theme& themeCallback(const AppConfig& cfg);
@@ -108,12 +116,14 @@ private:
     bool prevCaps_ = false;
     bool prevUsbMounted_ = false;
     bool prevBtConnected_ = false;
+    keypad::WakeFilter wakeKeys_{};
     bool deepSleeping_ = false;
     bool shortcuts_ = false;
     uint8_t updateProgress_ = 0xff;
 
     settings::PendingSave configSave_{};
     uint8_t themePreview_ = 0xff;
+    bool noticeOnSave_ = false;
 
     ActionPulse toastPulse_{};
     ActionPulse navPulse_{};

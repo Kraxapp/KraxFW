@@ -32,6 +32,11 @@ ui::ScreenResult PowerInfoModule::onAction(ui::UiHost& host, const ui::InputActi
     }
 
     if (action.isAction() && action.isPress()) {
+        if (host.isConfirming(kConfirmSleepId)) {
+            host.clearConfirm();
+            confirmingSnapshot_ = false;
+            host.invalidate(Dirty::Footer);
+        }
         host.services().power.resetMinMax();
         host.toast("Min/Max reset", ToastTone::Ok);
         host.invalidate(Dirty::Content);
@@ -47,8 +52,9 @@ ui::ScreenResult PowerInfoModule::onAction(ui::UiHost& host, const ui::InputActi
         }
         host.clearConfirm();
         confirmingSnapshot_ = false;
-        if (host.services().settings.deepSleep() != Error::None) {
-            host.toast("Save failed - sleep cancelled", ToastTone::Err);
+        const auto err = host.services().settings.deepSleep();
+        if (err != Error::None) {
+            host.toast(SettingsService::sleepError(err), ToastTone::Err);
             host.invalidate(Dirty::Content | Dirty::Footer);
         }
         return ui::ScreenResult::Stay;
@@ -81,16 +87,16 @@ void PowerInfoModule::onDraw(const ui::UiHost& host, ui::BandPainter& p) {
     snprintf(mvBuf, sizeof(mvBuf), "%u mV", pw.filteredMv);
 
     ui::HeroBannerSpec hero{};
-    hero.valueText = pctBuf;
-    hero.subText = powerStateLabel(pw.state);
-    hero.subColor = stateCol;
+    hero.valueText = pw.fresh() ? pctBuf : "--";
+    hero.subText = pw.fresh() ? powerStateLabel(pw.state) : "No reading";
+    hero.subColor = pw.fresh() ? stateCol : t.warn;
     hero.rightTopLabel = "ADC1 G10";
-    hero.rightValue = mvBuf;
+    hero.rightValue = pw.fresh() ? mvBuf : "--";
     hero.rightValueColor = t.accentBright;
     hero.badge = confirmSleep ? "CONFIRM?" : nullptr;
     hero.badgeFg = t.bg;
     hero.badgeBg = t.warn;
-    hero.hasProgress = true;
+    hero.hasProgress = pw.fresh();
     hero.progressPct = pw.percent;
     hero.progressColor = stateCol;
     hero.hasByteMood = true;
@@ -111,9 +117,9 @@ void PowerInfoModule::onDraw(const ui::UiHost& host, ui::BandPainter& p) {
 
     const uint16_t trendCol = pw.deltaMv >= 10 ? t.ok : (pw.deltaMv <= -10 ? t.warn : t.textPrimary);
     const ui::MetricTile tiles[3] = {
-        {"Raw",   rawVal,   t.textPrimary},
-        {"Range", rangeVal, t.textSecondary},
-        {"Trend", trendVal, trendCol},
+        {"Raw",   pw.fresh() ? rawVal : "--",   t.textPrimary},
+        {"Range", pw.initialized ? rangeVal : "--", t.textSecondary},
+        {"Trend", pw.fresh() ? trendVal : "--", trendCol},
     };
     ui::drawMetricGrid(p, t, {panel.x, static_cast<int16_t>(panel.y + 51), panel.w, 44}, tiles, 3);
 }

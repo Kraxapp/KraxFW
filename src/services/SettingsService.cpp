@@ -76,18 +76,28 @@ Error SettingsService::save() {
 }
 
 Error SettingsService::reboot() {
-    const Error err = save();
+    // Keep working in the explicitly indicated temporary mode after a failed load.
+    const Error err = temporary() ? Error::None : save();
     if (err != Error::None) return err;
     hal_.power.reboot();
     return Error::None;
 }
 
 Error SettingsService::deepSleep() {
-    const Error err = save();
+    // Keep working in the explicitly indicated temporary mode after a failed load.
+    const Error err = temporary() ? Error::None : save();
     if (err != Error::None) return err;
+    const Error wake = hal_.power.armWakeButton();
+    if (wake != Error::None) return wake;
     hal_.display.sleep();
     hal_.power.enterDeepSleep();
     return Error::None;
+}
+
+const char* SettingsService::sleepError(Error err) {
+    if (err == Error::WakeHeld) return "Release G0 and try again";
+    if (err == Error::WakeUnavailable) return "G0 wake failed - staying on";
+    return "Save failed - sleep cancelled";
 }
 
 } // namespace krax

@@ -9,6 +9,8 @@ namespace krax {
 class KeyTesterModule final : public IModule {
 public:
     void onEnter(AppContext& ctx) override;
+    void onTick(AppContext& ctx, uint32_t nowMs) override;
+    bool statusContext(const AppContext& ctx, char* out, size_t maxLen, uint16_t& color) const override;
     ModuleResult onInput(AppContext& ctx, const KeyEvent& ev) override;
     void onRender(AppContext& ctx, ui::BandPainter& p) override;
 
@@ -19,7 +21,11 @@ public:
 private:
     KeyEvent last_{};
     bool hasEvent_ = false;
-    uint32_t eventCount_ = 0;
+    uint16_t tested_[Keyboard::kRows]{};
+    uint8_t testedCount_ = 0;
+    bool ready_ = false;
+    uint32_t errors_ = 0;
+    uint32_t dropped_ = 0;
 };
 
 } // namespace krax

@@ -13,8 +13,7 @@ namespace krax {
 struct HomeStatus {
     bool usbConnected = false;
     bool btConnected = false;
-    uint8_t batteryPct = 100;
-    bool charging = false;
+    bool lowBattery = false;
 };
 
 // Four cohesive Home interfaces (Krax, Deck, Imprint, Eclipse) sharing one cursor.

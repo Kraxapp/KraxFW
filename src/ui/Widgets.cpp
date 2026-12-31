@@ -5,6 +5,35 @@
 
 namespace krax::ui {
 
+void drawInputField(BandPainter& p, const Theme& t, const Rect& field,
+                    const char* text, size_t cursor, const char* placeholder) {
+    if (!text || field.w < 28 || !p.intersects(field.y, field.h)) return;
+    drawCard(p, t, field);
+    p.drawRoundRect(field, 6, t.accentBright);
+    // Keep only the visible monospace prefix. Both editors cap input at
+    // 64 characters, so no heap allocation or repeated full-string scans.
+    char prefix[65]{};
+    const size_t length = strlen(text);
+    if (cursor > length) cursor = length;
+    const auto cell = p.textWidth("0", FontRole::Mono);
+    if (cell <= 0) return;
+    const size_t visible = static_cast<size_t>((field.w - 24) / cell);
+    size_t count = cursor < visible ? cursor : visible;
+    if (count >= sizeof(prefix)) count = sizeof(prefix) - 1;
+    memcpy(prefix, text + cursor - count, count);
+    const int16_t x = field.x + 8;
+    const int16_t caretX = x + 1 + p.textWidth(prefix, FontRole::Mono);
+    p.drawTextMidLeft(prefix, x, field.midY(), t.textPrimary, FontRole::Mono);
+    p.fillRect(caretX, field.midY() - 6, 2, 12, t.accentBright);
+    const int16_t right = field.right() - caretX - 10;
+    if (right < cell) return;
+    if (!length && placeholder) {
+        p.drawTextEllipsized(placeholder, caretX + 5, field.midY(), right, t.textSecondary, FontRole::Body);
+    } else {
+        p.drawTextEllipsized(text + cursor, caretX + 3, field.midY(), right, t.textPrimary, FontRole::Mono);
+    }
+}
+
 void drawKraxMark(BandPainter& p, int16_t cx, int16_t cy, uint16_t color, int16_t s) {
     // Byte's 16x12 mark. Mirror its four stepped corners around the bridge.
     if (!p.intersects(static_cast<int16_t>(cy - 6 * s), static_cast<int16_t>(12 * s))) return;
@@ -38,7 +67,7 @@ void drawStatusBar(BandPainter& p, const Theme& t, const StatusBarModel& model) 
     const int16_t batH = 7;
     const int16_t batX = static_cast<int16_t>(rx - batW - 2);
     const int16_t batY = static_cast<int16_t>(cy - batH / 2);
-    const bool charging = (model.powerState == PowerState::Charging || model.powerState == PowerState::UsbOrFull);
+    const bool charging = model.batteryAvailable && (model.powerState == PowerState::Charging || model.powerState == PowerState::UsbOrFull);
     uint16_t fillCol = t.ok;
     if (charging) {
         fillCol = t.accentBright;
@@ -56,7 +85,7 @@ void drawStatusBar(BandPainter& p, const Theme& t, const StatusBarModel& model) 
     int16_t fillW = static_cast<int16_t>((static_cast<uint16_t>(model.batteryPct) * innerMax + 50u) / 100u);
     if (fillW < 1 && model.batteryPct > 0) fillW = 1;
     if (fillW > innerMax) fillW = innerMax;
-    if (fillW > 0) {
+    if (model.batteryAvailable && fillW > 0) {
         p.fillRect(static_cast<int16_t>(batX + 2), static_cast<int16_t>(batY + 2), fillW, batH - 4, fillCol);
     }
     if (charging) {
@@ -70,8 +99,8 @@ void drawStatusBar(BandPainter& p, const Theme& t, const StatusBarModel& model) 
 
     rx = static_cast<int16_t>(batX - 4);
 
-    char pctBuf[6];
-    snprintf(pctBuf, sizeof(pctBuf), "%u%%", static_cast<unsigned>(model.batteryPct));
+    char pctBuf[6] = "--";
+    if (model.batteryAvailable) snprintf(pctBuf, sizeof(pctBuf), "%u%%", static_cast<unsigned>(model.batteryPct));
     p.drawTextMidRight(pctBuf, rx, cy, t.textSecondary, FontRole::Mono);
     rx = static_cast<int16_t>(rx - p.textWidth(pctBuf, FontRole::Mono) - 6);
 
