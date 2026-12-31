@@ -6,7 +6,6 @@
 #include "services/ServiceHub.hpp"
 #include "ui/Theme.hpp"
 #include <Arduino.h>
-#include <NimBLEDevice.h>
 #include <WiFi.h>
 #include <Wire.h>
 #include <cctype>
@@ -68,18 +67,6 @@ bool ensureGroveI2c(KraxVm::BridgeHw& hw) {
     return hw.groveBusReady;
 }
 
-void releaseBle(ui::UiHost& host, KraxVm::BridgeHw& hw) {
-    if (hw.bleSpoofAcquired) {
-        host.services().bleSpoof.stop();
-        hw.bleSpoofAcquired = false;
-    }
-    if (hw.bleCustomActive) {
-        if (auto* adv = NimBLEDevice::getAdvertising()) adv->stop();
-        NimBLEDevice::deinit(true);
-        hw.bleCustomActive = false;
-    }
-}
-
 void stopWifiScanState(ui::UiHost& host, KraxVm::BridgeHw& hw) {
     if (!hw.wifiAcquired) return;
     if (WiFi.getMode() != WIFI_OFF) {
@@ -118,44 +105,6 @@ void collectWifiResults(KraxVm::BridgeHw& hw) {
     delete[] recs;
 }
 
-bool ensureActiveHid(Hal& hal, KraxVm::BridgeHw& hw) {
-    if (hal.hid.isBleConnected()) {
-        hal.hid.setActiveTransport(HidTransport::Ble);
-        hw.hidUsed = true;
-        return true;
-    }
-    if (hal.hid.isUsbMounted()) {
-        hal.hid.setActiveTransport(HidTransport::Usb);
-        hw.hidUsed = true;
-        return true;
-    }
-    return false;
-}
-
-uint8_t lookupNamedHidKey(const char* name, uint8_t& outAscii) {
-    outAscii = 0;
-    if (!name || !name[0]) return 0;
-    if (name[1] == '\0') {
-        outAscii = static_cast<uint8_t>(name[0]);
-        return 0;
-    }
-    if (strcasecmp(name, "enter") == 0 || strcasecmp(name, "return") == 0) return HidUsage::Enter;
-    if (strcasecmp(name, "esc") == 0 || strcasecmp(name, "escape") == 0)   return HidUsage::Esc;
-    if (strcasecmp(name, "back") == 0 || strcasecmp(name, "backspace") == 0) return HidUsage::Back;
-    if (strcasecmp(name, "tab") == 0)   return HidUsage::Tab;
-    if (strcasecmp(name, "space") == 0) return HidUsage::Space;
-    if (strcasecmp(name, "right") == 0) return 0x4Fu;
-    if (strcasecmp(name, "left") == 0)  return 0x50u;
-    if (strcasecmp(name, "down") == 0)  return 0x51u;
-    if (strcasecmp(name, "up") == 0)    return 0x52u;
-    if (strcasecmp(name, "del") == 0 || strcasecmp(name, "delete") == 0) return 0x4Cu;
-    if ((name[0] == 'f' || name[0] == 'F') && name[1] >= '1' && name[1] <= '9') {
-        int num = atoi(name + 1);
-        if (num >= 1 && num <= 12) return static_cast<uint8_t>(0x3Au + (num - 1));
-    }
-    return 0;
-}
-
 } // namespace
 
 void KraxVm::releaseAllHardware(ui::UiHost& host) {
@@ -179,13 +128,8 @@ void KraxVm::releaseAllHardware(ui::UiHost& host) {
         hw_.groveGpioMask = 0;
     }
 
-    releaseBle(host, hw_);
     stopWifiScanState(host, hw_);
 
-    if (hw_.hidUsed) {
-        hal.hid.releaseAll();
-        hw_.hidUsed = false;
-    }
     keepAwake_ = false;
 }
 
@@ -424,12 +368,10 @@ Value KraxVm::dispatchHardware(ui::UiHost& host, uint16_t sysId, const Value* ar
                 return Value::integer(-1);
             }
 
-            // Yield BLE before WiFi scan on single 2.4 GHz radio.
             if (hal.hid.isBleActive()) {
                 hal.hid.stopBle();
                 hal.hid.setActiveTransport(HidTransport::None);
             }
-            releaseBle(host, hw_);
 
             host.services().net.suspendAutoConnect(true);
             hw_.wifiAcquired = true;
@@ -493,112 +435,16 @@ Value KraxVm::dispatchHardware(ui::UiHost& host, uint16_t sysId, const Value* ar
             }
             return Value::integer(hw_.wifiAps[idx].rssi);
         }
-        case KbcSys::BleAdv: {
-            stopWifiScanState(host, hw_);
-            if (hal.hid.isBleActive()) {
-                hal.hid.stopBle();
-                hal.hid.setActiveTransport(HidTransport::None);
-            }
-
-            if (arg(0).type == Value::StrRef) {
-                const char* mode = resolveStr(arg(0));
-                if (strcasecmp(mode, "apple") == 0 || strcasecmp(mode, "airpods") == 0) {
-                    releaseBle(host, hw_);
-                    const uint8_t pct = argc >= 2 ? static_cast<uint8_t>(asInt(arg(1))) : 85;
-                    hw_.bleSpoofAcquired = host.services().bleSpoof.start(BleSpoofProfile::Apple, pct, 0);
-                    return Value::boolean(hw_.bleSpoofAcquired);
-                }
-                if (strcasecmp(mode, "android") == 0 || strcasecmp(mode, "fastpair") == 0) {
-                    releaseBle(host, hw_);
-                    const uint8_t model = argc >= 2 ? static_cast<uint8_t>(asInt(arg(1))) : 0;
-                    hw_.bleSpoofAcquired = host.services().bleSpoof.start(BleSpoofProfile::Android, 85, model);
-                    return Value::boolean(hw_.bleSpoofAcquired);
-                }
-            }
-
-            if (hw_.bleSpoofAcquired) {
-                host.services().bleSpoof.stop();
-                hw_.bleSpoofAcquired = false;
-            }
-            char nameBuf[25] = "Krax-Beacon";
-            if (argc >= 1 && arg(0).type == Value::StrRef) {
-                const char* s = resolveStr(arg(0));
-                if (s && s[0]) snprintf(nameBuf, sizeof(nameBuf), "%s", s);
-            }
-            if (!hw_.bleCustomActive) {
-                NimBLEDevice::init(nameBuf);
-                NimBLEDevice::setPower(ESP_PWR_LVL_P6);
-                hw_.bleCustomActive = true;
-            }
-            auto* adv = NimBLEDevice::getAdvertising();
-            if (!adv) return Value::boolean(false);
-            if (adv->isAdvertising()) adv->stop();
-
-            NimBLEAdvertisementData advData;
-            if (arg(0).type == Value::ArrRef) {
-                if (const VmArray* arr = getArray(arg(0))) {
-                    uint8_t raw[31]{};
-                    const size_t n = arr->len <= 31 ? arr->len : 31;
-                    for (size_t i = 0; i < n; ++i) raw[i] = static_cast<uint8_t>(asInt(arr->items[i]));
-                    advData.addData(reinterpret_cast<char*>(raw), n);
-                }
-            } else {
-                advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
-                advData.setName(nameBuf);
-            }
-            adv->setScanResponse(false);
-            adv->setAdvertisementType(BLE_GAP_CONN_MODE_NON);
-            adv->setAdvertisementData(advData);
-            return Value::boolean(adv->start());
-        }
+        // Preserve the ABI and report unavailable capabilities to add-ons.
+        // The on-device Remote still supports explicit key presses.
         case KbcSys::BleStop:
-            releaseBle(host, hw_);
             return Value::nil();
+        case KbcSys::BleAdv:
         case KbcSys::HidReady:
-            return Value::boolean(ensureActiveHid(hal, hw_));
-        case KbcSys::HidType: {
-            if (!ensureActiveHid(hal, hw_)) return Value::boolean(false);
-            char text[256]{};
-            valueToStr(arg(0), text, sizeof(text));
-            for (size_t i = 0; text[i] != '\0'; ++i) {
-                if (digitalRead(BoardPins::kBtnG0) == LOW) {
-                    requestStop();
-                    hal.hid.releaseAll();
-                    return Value::boolean(false);
-                }
-                hal.hid.sendChar(text[i]);
-            }
-            return Value::boolean(true);
-        }
-        case KbcSys::HidKey: {
-            if (!ensureActiveHid(hal, hw_)) return Value::boolean(false);
-            const uint8_t mods = argc >= 2 ? static_cast<uint8_t>(asInt(arg(1))) : 0;
-            if (arg(0).type == Value::StrRef) {
-                uint8_t ascii = 0;
-                const uint8_t usage = lookupNamedHidKey(resolveStr(arg(0)), ascii);
-                if (usage != 0) return Value::boolean(hal.hid.sendKey(mods, usage));
-                if (ascii != 0) {
-                    if (mods == 0) return Value::boolean(hal.hid.sendChar(static_cast<char>(ascii)));
-                    const char lc = static_cast<char>(tolower(ascii));
-                    if (lc >= 'a' && lc <= 'z') {
-                        return Value::boolean(hal.hid.sendKey(mods, static_cast<uint8_t>(0x04u + (lc - 'a'))));
-                    }
-                }
-                return Value::boolean(false);
-            }
-            return Value::boolean(hal.hid.sendKey(mods, static_cast<uint8_t>(asInt(arg(0)))));
-        }
-        case KbcSys::HidMouse: {
-            if (!ensureActiveHid(hal, hw_)) return Value::boolean(false);
-            auto clampI8 = [](int32_t v) -> int8_t {
-                return static_cast<int8_t>(v < -127 ? -127 : (v > 127 ? 127 : v));
-            };
-            const int8_t dx = clampI8(asInt(arg(0)));
-            const int8_t dy = clampI8(asInt(arg(1)));
-            const int8_t wh = argc >= 3 ? clampI8(asInt(arg(2))) : 0;
-            const uint8_t btn = argc >= 4 ? static_cast<uint8_t>(asInt(arg(3))) : 0;
-            return Value::boolean(hal.hid.sendMouse(dx, dy, wh, btn));
-        }
+        case KbcSys::HidType:
+        case KbcSys::HidKey:
+        case KbcSys::HidMouse:
+            return Value::boolean(false);
 
         default:
             return Value::nil();

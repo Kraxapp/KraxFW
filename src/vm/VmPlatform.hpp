@@ -33,9 +33,6 @@ struct VmHardware {
     WifiAp wifiAps[16]{};
     uint8_t wifiApCount = 0;
 
-    bool bleSpoofAcquired = false;
-    bool bleCustomActive = false;
-    bool hidUsed = false;
 };
 
 } // namespace krax::vm

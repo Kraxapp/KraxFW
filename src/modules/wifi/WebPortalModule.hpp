@@ -7,7 +7,7 @@
 
 namespace krax {
 
-// Captive-portal Wi-Fi configuration & DuckyScript manager with scannable QR codes.
+// Captive-portal Wi-Fi configuration with scannable QR codes.
 // WebServer and DNSServer live behind file-scope static pointers so this module stays
 // tiny inside ModuleRegistry's 4 KB placement-new arena.
 class WebPortalModule final : public IModule {

@@ -1,6 +1,6 @@
 # KraxFW — M5Stack Cardputer-Adv
 
-[![Release](https://img.shields.io/badge/release-v0.2.2-233df0?style=flat-square)](https://github.com/Kraxapp/KraxFW/releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.3.2-233df0?style=flat-square)](https://github.com/Kraxapp/KraxFW/releases/latest)
 [![Platform](https://img.shields.io/badge/MCU-ESP32--S3FN8%20(8MB%20Flash)-222?style=flat-square)](https://docs.m5stack.com/en/core/Cardputer-Adv)
 [![KraxVM](https://img.shields.io/badge/lang-krax--lang-233df0?style=flat-square)](https://github.com/Kraxapp/krax-lang)
 [![Web Flasher](https://img.shields.io/badge/krax.app-Web%20Flasher%20%26%20Docs-22cc88?style=flat-square)](https://krax.app/flash)
@@ -14,7 +14,9 @@
 
 ---
 
-## В разработке · 0.2.4
+## Публичный выпуск · 0.3.2
+
+Этот выпуск сохраняет ручной USB/BLE-пульт и диагностику. В него не входят Deauth Lab, AP Spoofer, Lab Portal, Probe Sniffer, BLE Phones и Ducky Macros. Для аддонов операции ввода HID и BLE-рекламы возвращают признак недоступности. Перед обновлением проверьте совместимость своих программ.
 
 - **Главный экран** показывает все шесть разделов. Стрелки перемещают курсор, клавиша `H` открывает подсказки. В меню после полусекунды простоя интервал опроса увеличивается с 5 до 15 мс, при передаче по USB он сокращается до 1 мс.
 - **Add-ons** ищет по всем страницам, сохраняет выбор после обновления и помечает установленную поверх запущенного аддона версию значком `NEW`.
@@ -47,10 +49,10 @@
 
 ### Память и размер образа
 
-| Измерение PlatformIO | 0.2.2 | 0.2.3 | 0.2.4 |
-| --- | ---: | ---: | ---: |
-| Flash в слоте 3 МиБ | 1 456 093 Б | 1 482 933 Б | 1 491 285 Б |
-| Статическая RAM | 87 236 Б | 87 268 Б | 87 284 Б |
+| Измерение PlatformIO | 0.2.2 | 0.2.3 | 0.2.4 | 0.3.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Flash в слоте 3 МиБ | 1 456 093 Б | 1 482 933 Б | 1 491 285 Б | 1 454 573 Б |
+| Статическая RAM | 87 236 Б | 87 268 Б | 87 284 Б | 83 548 Б |
 
 Значения зависят от версий библиотек. Размер файла `firmware.bin` вместе с заголовками может отличаться от расчёта Flash в PlatformIO. Для обновления используйте фактическую длину файла.
 
@@ -67,14 +69,14 @@
 4. После первой установки `v0.2` дальнейшие обновления прошивки и загрузка `.kbc`-аддонов работают **без кнопки `G0`** через **[https://krax.app/app/devices](https://krax.app/app/devices)**.
 
 ### Способ 2 — `esptool` из готового релиза
-Скачай 4 бинарника из [Releases v0.2.2](https://github.com/Kraxapp/KraxFW/releases/tag/v0.2.2):
+Скачай 4 бинарника из [Releases v0.3.2](https://github.com/Kraxapp/KraxFW/releases/tag/v0.3.2):
 
 ```bash
 esptool.py --chip esp32s3 --baud 460800 write_flash \
   0x0     bootloader.bin \
   0x8000  partitions.bin \
-  0xe000  boot_app0.bin \
-  0x10000 firmware.bin
+  0x10000 firmware.bin \
+  0xe000  boot_app0.bin
 ```
 
 | Файл | Смещение | Размер |
@@ -82,7 +84,7 @@ esptool.py --chip esp32s3 --baud 460800 write_flash \
 | `bootloader.bin` | `0x0` | 15 104 Б |
 | `partitions.bin` | `0x8000` | 3 072 Б |
 | `boot_app0.bin` | `0xe000` | 8 192 Б |
-| `firmware.bin` | `0x10000` | 1 456 512 Б |
+| `firmware.bin` | `0x10000` | 1 455 056 Б |
 
 ---
 
@@ -159,7 +161,7 @@ python test/usb/check_device.py --port COM4 --soak 180
 | `otadata` | `data / ota` | `0xE000` | 8 КБ | Выбор активного OTA-слота |
 | `app0` | `app / ota_0` | `0x10000` | 3 МБ | Основной слот прошивки |
 | `app1` | `app / ota_1` | `0x310000` | 3 МБ | Слот для `USB-OTA` |
-| `littlefs` | `data / spiffs` | `0x610000` | 1.875 МБ | `/addons/*.kbc`, `/addons/*.kv`, `/ducky/` |
+| `littlefs` | `data / spiffs` | `0x610000` | 1.875 МБ | `/addons/*.kbc`, `/addons/*.kv` |
 | `coredump` | `data / coredump` | `0x7F0000` | 64 КБ | Дампы сбоев |
 
 ---
@@ -168,8 +170,8 @@ python test/usb/check_device.py --port COM4 --soak 180
 
 - **Аддоны `KraxVM` (`/addons/`):** запуск байткода `.kbc`, проверка и просмотр метаданных, постоянное хранилище `store.get/set` в LittleFS и автозапуск по USB-C. Писать аддоны можно на **KraxLua** или нативно на **KraxASM** (`@mode kasm` + `.hex`) в документации [krax.app/docs](https://krax.app/docs).
 - **Wi-Fi Suite:** сканер сетей (с прокруткой, сортировкой по RSSI и сохранением), карта каналов 1–13, график RSSI, LAN-сканер, точка доступа / веб-портал настройки (`gzip` HTML) и быстрая настройка Wi-Fi по клавише **`W`**.
-- **BLE Suite (`NimBLE-Arduino`):** сканер, радар сигнала, статистика окружения, наушники/медиа.
-- **Пульт ПК (USB / BLE HID `Krax-Remote`):** профили Windows / macOS / Linux, панели Media, Mouse, Slides, Web, Edit, Desk, Classic, Favorites, PC Lab, DuckyScript-макросы из LittleFS и опциональный компаньон [KraxDesk](tools/KraxDesk/KraxDesk.cs).
+- **BLE Suite (`NimBLE-Arduino`):** сканер, радар сигнала, статистика окружения.
+- **Пульт ПК (USB / BLE HID `Krax-Remote`):** профили Windows / macOS / Linux, панели Media, Mouse, Slides, Web, Edit, Desk, Classic, Favorites, PC Lab и опциональный компаньон [KraxDesk](tools/KraxDesk/KraxDesk.cs).
 - **Signals (ИК `GPIO44`):** `TV Off`, пульты Samsung / LG / Sony / Toshiba, LED-ленты NEC и кастомный HEX-код.
 - **System & Hardware:** `Settings` (12 тем включая светлую, 4 стиля главного экрана, яркость, автосон), `Power Info`, `System Info`, `RGB LED` (`WS2812` на `GPIO21`), `Mic Spectrum` (`ES8311`), `QR Tool`, `I2C Scanner` (`G8/G9` + Grove `G2/G1`), `Key Tester`.
 
@@ -203,7 +205,7 @@ python test/usb/check_device.py --port COM4 --soak 180
 - `src/hal/` — `BoardPins`, `I2cBus`, `Imu` (`BMI270`), `Display` (`ST7789V2`), `Keyboard` (`TCA8418`), `Audio` (`ES8311`), `IrTx`, `HidRemote`, `Power`, `SettingsStore`, `WifiCredsStore`.
 - `src/vm/` — `KbcFormat`, `KraxVm`, `KraxVmBridge` (`0x0001..0x006D`).
 - `src/ui/` — темы, `UiProfile`, `Screen`, `Components`, `DirtyCanvas`, иконки и шрифты.
-- `src/services/` — `NetService`, `SettingsService`, `PowerService`, `BleSpoofService`, `WifiSpoofService`, `ServiceHub`.
+- `src/services/` — `NetService`, `SettingsService`, `PowerService`, `ServiceHub`.
 - `src/modules/` — `addons`, `wifi`, `ble`, `finder`, `remote`, `signals`, `system`.
 - `tools/KraxDesk/` — опциональный компаньон для Windows.
 - `docs/launcher/` — превью экранов и интерактивные демо ([sigil.html](docs/launcher/sigil.html), [hack.html](docs/launcher/hack.html)).

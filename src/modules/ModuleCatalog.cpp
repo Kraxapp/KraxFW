@@ -1,11 +1,9 @@
 #include "ModuleRegistry.hpp"
 #include "modules/ScreenAdapter.hpp"
 #include "addons/AddonsModule.hpp"
-#include "ble/BleHeadphonesModule.hpp"
 #include "ble/BleScanModule.hpp"
 #include "ble/BleStatsModule.hpp"
 #include "finder/FinderModule.hpp"
-#include "remote/DuckyMacroModule.hpp"
 #include "remote/RemoteModule.hpp"
 #include "signals/IrRemoteModule.hpp"
 #include "system/I2cScannerModule.hpp"
@@ -17,11 +15,7 @@
 #include "system/SettingsModule.hpp"
 #include "system/SystemInfoModule.hpp"
 #include "wifi/WebPortalModule.hpp"
-#include "wifi/WifiApModule.hpp"
 #include "wifi/WifiChannelModule.hpp"
-#include "wifi/WifiDeauthModule.hpp"
-#include "wifi/WifiProbeModule.hpp"
-#include "wifi/WifiLabPortalModule.hpp"
 #include "wifi/WifiInfoModule.hpp"
 #include "wifi/WifiLanModule.hpp"
 #include "wifi/WifiRssiModule.hpp"
@@ -49,7 +43,7 @@ IModule* makeScreenInArena(void* arena, Args&&... args) {
 }
 
 const ModuleEntry ModuleRegistry::kEntries[] = {
-    // WiFi Suite (9 tools — Internet/WPS right at top)
+    // WiFi Suite (8 tools — Internet/WPS right at top)
     {{"krax.wifi", "Internet", "WPS/QR", Category::WiFi, ModuleIcon::WifiScan, false},
      [](void* a) { return makeInArena<WifiSetupModule>(a); }},
     {{"wifi.scan", "Networks", "2.4 GHz", Category::WiFi, ModuleIcon::WifiScan, false},
@@ -66,34 +60,22 @@ const ModuleEntry ModuleRegistry::kEntries[] = {
      [](void* a) { return makeInArena<WifiRssiModule>(a); }},
     {{"wifi.info", "Radio info", "MAC / TX", Category::WiFi, ModuleIcon::Info, false},
      [](void* a) { return makeInArena<WifiInfoModule>(a); }},
-    {{"wifi.ap", "AP Spoofer", "SPOOF", Category::WiFi, ModuleIcon::Portal, false},
-     [](void* a) { return makeScreenInArena<WifiApModule>(a); }},
-    {{"wifi.deauth", "Deauth Lab", "OWN NET", Category::WiFi, ModuleIcon::Waveform, false},
-     [](void* a) { return makeScreenInArena<WifiDeauthModule>(a); }},
-    {{"wifi.probe", "Probe Sniffer", "PASSIVE", Category::WiFi, ModuleIcon::Radar, false},
-     [](void* a) { return makeScreenInArena<WifiProbeModule>(a); }},
-    {{"wifi.labportal", "Lab Portal", "OWN NET", Category::WiFi, ModuleIcon::Portal, false},
-     [](void* a) { return makeScreenInArena<WifiLabPortalModule>(a); }},
 
-    // BLE Suite (4 tools)
+    // BLE Suite (3 tools)
     {{"ble.scan", "Scanner", "SMART", Category::Ble, ModuleIcon::Ble, false},
      [](void* a) { return makeInArena<BleScanModule>(a); }},
     {{"ble.radar", "Device finder", "AUDIO", Category::Ble, ModuleIcon::Radar, false},
      [](void* a) { return makeInArena<FinderModule>(a, FinderSource::Ble); }},
     {{"ble.stats", "Env Stats", "MAP", Category::Ble, ModuleIcon::Bars, false},
      [](void* a) { return makeInArena<BleStatsModule>(a); }},
-    {{"ble.phones", "BLE Phones", "IOS/AND", Category::Ble, ModuleIcon::Ble, false},
-     [](void* a) { return makeScreenInArena<BleHeadphonesModule>(a); }},
 
     // Remote (launches directly from Home)
     {{"remote.hid", "Remote PC", "USB/BT", Category::Remote, ModuleIcon::Keycap, false},
      [](void* a) { return makeInArena<RemoteModule>(a); }},
 
-    // System & Onboard Hardware Suite (9 focused tools — IR lives cleanly under Signals)
+    // System & Onboard Hardware Suite (8 focused tools — IR lives cleanly under Signals)
     {{"sys.settings", "Settings", "NVS", Category::System, ModuleIcon::Sliders, false},
      [](void* a) { return makeScreenInArena<SettingsModule>(a); }},
-    {{"sys.ducky", "Ducky Macros", "LFS", Category::System, ModuleIcon::Script, false},
-     [](void* a) { return makeInArena<DuckyMacroModule>(a); }},
     {{"sys.mic", "Mic Spectrum", "ES8311", Category::System, ModuleIcon::Mic, false},
      [](void* a) { return makeInArena<MicSpectrumModule>(a); }},
     {{"sys.qr", "QR Code", "GEN", Category::System, ModuleIcon::QrCode, false},
