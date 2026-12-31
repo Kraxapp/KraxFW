@@ -11,14 +11,21 @@ import sys
 import time
 import zlib
 
-import serial
-
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from usb_link import Link
 
 
 class Board(Link):
+    def require_test_mode(self, hello):
+        assert self.uid and self.uid == hello["hw_uid"]
+        assert all(hello.get(k) for k in ("boot_ok", "fs_ready", "supports_target", "supports_debug"))
+        assert hello["transfer"] == "idle" and not hello["vm_active"]
+        assert len(hello["elf_sha256"]) == 64
+        # A bound Link always addresses its own UID. Use a separate read-only
+        # probe with a well-formed ID differing by one bit.
+        other = f"{int(self.uid, 16) ^ 1:012X}"
+        Link(self.port, other).request("hello", error="wrong_device")
+
     def upload(self, slug, fixture, failure=None):
         data = bytearray(base64.b64decode(fixture["bytes"]))
         if failure == "invalid_kbc":
@@ -99,16 +106,20 @@ def temporary_addon(board, programs):
         assert before == board.catalog()
 
 
+def check_uploads(board, programs, slug):
+    version = board.upload(slug, programs["stress"])
+    assert board.catalog()[slug] == version
+    for error in ("abort", "crc32_mismatch", "invalid_kbc", "missing_entrypoint"):
+        board.upload(slug, programs["library"], error)
+        assert board.catalog()[slug] == version
+    board.upload(slug, programs["underflow"], "kbc_stack_underflow")
+    assert board.catalog()[slug] == version
+
+
 def exercise(board):
     programs = compile_fixtures("programs.mjs")
     with temporary_addon(board, programs) as slug:
-        version = board.upload(slug, programs["stress"])
-        assert board.catalog()[slug] == version
-        for error in ("abort", "crc32_mismatch", "invalid_kbc", "missing_entrypoint"):
-            board.upload(slug, programs["library"], error)
-            assert board.catalog()[slug] == version
-        board.upload(slug, programs["underflow"], "kbc_stack_underflow")
-        assert board.catalog()[slug] == version
+        check_uploads(board, programs, slug)
         board.check_vm(slug, programs["stress"])
         board.check_vm(slug, programs["stress"], 2)
         for name in ("reload", "limit", "draw"):
@@ -178,19 +189,15 @@ def main():
         parser.error("Provide a positive number of seconds")
     if not __debug__:
         parser.error("Run with assertions enabled")
+    import serial
     with serial.Serial(args.port, 115200, timeout=0.25, write_timeout=3) as port:
         time.sleep(0.3)
         port.write(b"\n")
         board = Board(port)
-        hello = board.request("hello")
-        assert hello["board"] == "cardputer-adv" and hello["hw_uid"]
+        hello = board.identify()
         print("Firmware", hello["fw_version"], "slot", hello.get("ota_slot"), "state", hello.get("ota_state"))
         if args.exercise or duration is not None:
-            assert all(hello.get(k) for k in ("boot_ok", "fs_ready", "supports_target", "supports_debug"))
-            assert hello["transfer"] == "idle" and not hello["vm_active"]
-            assert len(hello["elf_sha256"]) == 64
-            board.uid = hello["hw_uid"]
-            board.request("hello", target="wrong", error="wrong_device")
+            board.require_test_mode(hello)
             if args.exercise:
                 exercise(board)
             else:

@@ -23,6 +23,8 @@ class Link:
 
     def request(self, op, *, error=None, timeout=6, **fields):
         if self.uid:
+            if "target" in fields and fields["target"] != self.uid:
+                raise BoardError("Cannot override the selected Cardputer")
             fields["target"] = self.uid
         line = json.dumps(dict(v=1, op=op, **fields), separators=(",", ":")).encode() + b"\n"
         if len(line) > 2048:

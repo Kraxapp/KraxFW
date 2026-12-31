@@ -148,6 +148,15 @@ class UpdateTest(unittest.TestCase):
         with self.assertRaises(BoardError):
             self.drive(apply=False, verify=True)
 
+    def test_target_cannot_change_mid_session(self):
+        with self.port.connect("TEST") as link:
+            link.identify()
+            with self.assertRaisesRegex(BoardError, "Cannot override"):
+                link.request("ota_begin", target="111111111111")
+            self.assertEqual(self.port.operation, ["hello"])
+            self.assertEqual(link.uid, self.port.uid)
+            self.assertEqual(link.identify()["hw_uid"], self.port.uid)
+
     def test_bad_preflight(self):
         for key, value in (("transfer", "addon"), ("vm_active", True), ("ota_capacity", 1),
                            ("boot_slot", "app0"), ("fw_version", "99.0.0"), ("fw_version", self.image.version),

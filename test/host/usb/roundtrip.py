@@ -5,7 +5,9 @@ import sys
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "usb"))
 from pack_firmware import BUILD, check_application, firmware_version, sha
+from check_device import Board, check_uploads, compile_fixtures, temporary_addon
 from usb_link import Link
 from usb_update import Image, commit, installed, send_image
 
@@ -40,7 +42,7 @@ def main():
     command = [str(Path(sys.argv[1]).resolve()), "--loopback", image.digest]
     with subprocess.Popen(command, cwd=BUILD, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
         port = Pipe(process)
-        link = Link(port)
+        link = Board(port)
         before = link.identify()
         assert before["image_format"] == 1 and before["max_chunk"] == 1024
         assert before["ota_slot"] == "app0" and not installed(before, image)
@@ -49,6 +51,11 @@ def main():
         for i in range(11):
             crc = zlib.crc32(bytes([0, i, 255]))
             expected[f"test{i}"] = (3, f"{crc:08x}")
+        assert link.catalog() == expected
+        link.require_test_mode(before)
+        programs = compile_fixtures("programs.mjs")
+        with temporary_addon(link, programs) as slug:
+            check_uploads(link, programs, slug)
         assert link.catalog() == expected
         progress = []
         send_image(link, image, progress.append)
@@ -60,7 +67,7 @@ def main():
         assert fresh.catalog() == expected
         process.stdin.close()
         assert process.wait(timeout=5) == 0
-    print(f"USB loopback: {len(progress)} chunks, {len(app)} bytes, ELF and 11 catalogue CRCs matched")
+    print(f"USB loopback: {len(progress)} chunks, {len(app)} bytes, upload safeguards, ELF and 11 catalogue CRCs matched")
 
 
 if __name__ == "__main__":
