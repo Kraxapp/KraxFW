@@ -1,8 +1,16 @@
 """Small synchronous KraxFW USB CDC client. No automatic port selection or retries."""
 import json
 import re
+import sys
 import time
 from contextlib import contextmanager
+
+
+def configure_cli_output():
+    """Keep redirected diagnostics and measurements readable on legacy Windows code pages."""
+    for stream in (sys.stdout, sys.stderr):
+        if not stream.isatty():
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
 class BoardError(RuntimeError):

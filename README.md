@@ -113,6 +113,12 @@ python tools/usb_update.py build.zip --port COM4 --apply
 python tools/usb_update.py build.zip --port COM4 --verify
 ```
 
+Если в Windows команда `python` указывает на другое окружение, запускайте утилиту из PowerShell с Python из PlatformIO. Эта команда проверяет готовность платы без записи.
+
+```powershell
+& "$HOME\.platformio\penv\Scripts\python.exe" tools/usb_update.py build.zip --port COM4
+```
+
 Установщик отправляет только `firmware.bin`. Он проверяет плату, версию, слот, SHA-256 ELF и, когда каталог доступен, размеры и CRC32 аддонов до и после обновления. При обрыве связи на перезагрузке дождитесь появления порта и выполните `--verify`. [Разбор сообщений загрузчика](docs/diagnostics.md).
 
 ### Проверки без платы

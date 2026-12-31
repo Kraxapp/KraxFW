@@ -2,6 +2,8 @@
 import base64
 import io
 import json
+import os
+import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 import sys
@@ -156,6 +158,21 @@ class UpdateTest(unittest.TestCase):
             self.assertEqual(self.port.operation, ["hello"])
             self.assertEqual(link.uid, self.port.uid)
             self.assertEqual(link.identify()["hw_uid"], self.port.uid)
+
+    def test_cli_with_legacy_output_encoding(self):
+        script = Path(__file__).resolve().parents[2] / "tools" / "usb_update.py"
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "build.zip"
+            path.write_bytes(self.archive)
+            for digest, code, message in ((sha(self.archive), 0, "Проверен архив"), ("0" * 64, 1, "Ошибка.")):
+                result = subprocess.run(
+                    [sys.executable, str(script), str(path), "--sha256", digest],
+                    env=dict(os.environ, PYTHONIOENCODING="cp1252"), capture_output=True,
+                    encoding="utf-8", timeout=15, check=False,
+                )
+                self.assertEqual(result.returncode, code)
+                self.assertIn(message, result.stderr if code else result.stdout)
+                self.assertNotIn("Traceback", result.stderr)
 
     def test_bad_preflight(self):
         for key, value in (("transfer", "addon"), ("vm_active", True), ("ota_capacity", 1),

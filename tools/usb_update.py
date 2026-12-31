@@ -12,7 +12,7 @@ import zipfile
 import zlib
 
 from pack_firmware import BOARD, OFFSETS, sha, verify
-from usb_link import BoardError, connect, unique_fields
+from usb_link import BoardError, configure_cli_output, connect, unique_fields
 
 SLOTS = {"app0": "app1", "app1": "app0"}
 MAX_ARCHIVE = 5 * 1024 * 1024
@@ -237,4 +237,5 @@ def main():
 
 
 if __name__ == "__main__":
+    configure_cli_output()
     sys.exit(main())

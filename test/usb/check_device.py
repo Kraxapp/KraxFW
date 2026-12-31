@@ -12,7 +12,7 @@ import time
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from usb_link import Link
+from usb_link import Link, configure_cli_output
 
 
 class Board(Link):
@@ -205,4 +205,5 @@ def main():
 
 
 if __name__ == "__main__":
+    configure_cli_output()
     main()
